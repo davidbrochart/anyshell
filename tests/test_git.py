@@ -179,12 +179,9 @@ async def test_git_push_updates_remote_and_tracks_renamed_branch(tmp_path, monke
         "git add file; git commit -m first; git branch work; git switch work",
     )
     assert status == 0, events
-    with Repo(tmp_path / "work") as local:
-        config = local.get_config()
-        config.set((b"remote", b"origin"), b"url", b"../remote")
-        config.write_to_path()
-
-    status, events = await run(shell, "git push -u origin HEAD:published")
+    status, events = await run(
+        shell, "git remote add origin ../remote; git push -u origin HEAD:published"
+    )
     assert status == 0, events
     with Repo(tmp_path / "work") as local, Repo(tmp_path / "remote") as remote:
         first_commit = local.head()
@@ -210,3 +207,70 @@ async def test_git_push_updates_remote_and_tracks_renamed_branch(tmp_path, monke
     with Repo(tmp_path / "work") as local, Repo(tmp_path / "remote") as remote:
         assert remote.refs[Ref(b"refs/heads/published")] == latest
         assert local.refs[Ref(b"refs/remotes/origin/published")] == latest
+
+
+async def test_git_remote_configures_fetch_and_push_urls(tmp_path):
+    shell = Session(LocalFileSystem(tmp_path))
+    status, events = await run(shell, "git init; git remote")
+    assert status == 0
+    assert not [event for event in events if event.kind == "output"]
+
+    status, events = await run(
+        shell,
+        "git remote add origin ../upstream; "
+        "git remote set-url origin ../fetch; "
+        "git remote set-url --push origin ../push; "
+        "git remote; git remote -v; git remote get-url origin; "
+        "git remote get-url --push origin",
+    )
+    assert status == 0, events
+    assert [event.value for event in events if event.kind == "output"] == [
+        "origin",
+        "origin\t../fetch (fetch)",
+        "origin\t../push (push)",
+        "../fetch",
+        "../push",
+    ]
+
+    status, events = await run(shell, "git remote add origin duplicate")
+    assert status == 1
+    assert any("already exists" in event.value for event in events)
+    status, events = await run(shell, "git remote rm origin; git remote")
+    assert status == 0, events
+    assert not [event for event in events if event.kind == "output"]
+
+
+async def test_git_diff_compares_ancestor_to_working_tree_or_commit(
+    tmp_path, monkeypatch
+):
+    for variable in ("GIT_AUTHOR", "GIT_COMMITTER"):
+        monkeypatch.setenv(f"{variable}_NAME", "AnyShell Test")
+        monkeypatch.setenv(f"{variable}_EMAIL", "test@example.org")
+
+    shell = Session(LocalFileSystem(tmp_path))
+    status, events = await run(
+        shell,
+        "git init; echo initial > file; git add file; git commit -m initial; "
+        "echo committed >> file; git add file; git commit -m second; "
+        "echo staged >> file; git add file; echo unstaged >> file",
+    )
+    assert status == 0, events
+
+    for command, expected in (
+        ("git diff HEAD~1", ["+committed", "+staged", "+unstaged"]),
+        ("git diff --cached HEAD^", ["+committed", "+staged"]),
+        ("git diff HEAD~1 HEAD", ["+committed"]),
+    ):
+        status, events = await run(shell, command)
+        assert status == 0, events
+        assert [
+            event.value
+            for event in events
+            if event.kind == "output"
+            and event.value.startswith("+")
+            and not event.value.startswith("+++")
+        ] == expected
+
+    status, events = await run(shell, "git diff HEAD~99")
+    assert status == 1
+    assert any("unknown or invalid commit revision" in event.value for event in events)

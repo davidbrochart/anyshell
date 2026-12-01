@@ -36,6 +36,11 @@ and `git ls-files` emit text that can feed pipelines and redirections.
 The browser demo stores repositories on Pyodide's virtual filesystem and
 commits skip shell hooks there.
 
+Use `git remote -v` to see fetch and push URLs, `git remote add NAME URL` to
+configure a remote, and `git remote set-url NAME URL` to update it.
+`git remote get-url` and `git remote set-url` accept `--push` to select the
+push URL. Use `git remote remove NAME` to remove a remote.
+
 Use `git push origin main` to push a branch and `git push -u origin main` to
 set its upstream. With no arguments, `git push` uses the current branch and
 its upstream, or the branch of the same name on `origin`. The built-in

@@ -256,16 +256,38 @@ def _color_diff(lines):
             yield line
 
 
+def _diff_revisions(repo, revision, revision2, *, staged, outstream):
+    from dulwich import porcelain
+    from dulwich.objectspec import parse_commit, parse_object
+
+    def resolve(value):
+        if value is None:
+            return None
+        try:
+            if "~" in value or "^" in value:
+                value_object = parse_object(repo, value)
+                return parse_commit(repo, value_object.id)
+            return parse_commit(repo, value)
+        except (KeyError, ValueError):
+            raise ShellError(f"unknown or invalid commit revision {value!r}") from None
+
+    porcelain.diff(
+        repo, resolve(revision), resolve(revision2), staged=staged, outstream=outstream
+    )
+
+
 @_app.command(name="diff")
 async def diff(
+    revision: str | None = None,
+    revision2: str | None = None,
     *,
     staged: Annotated[bool, Parameter(name=["--staged", "--cached"])] = False,
     ctx: GitContext,
     stdout: GitOutput,
 ):
-    """Show unstaged or staged changes."""
+    """Compare the working tree, index, or two commit revisions."""
     output = BytesIO()
-    _run(ctx, "diff", staged=staged, outstream=output)
+    _run(ctx, _diff_revisions, revision, revision2, staged=staged, outstream=output)
     lines = output.getvalue().decode("utf-8", errors="replace").splitlines()
     await _page_output(ctx, stdout, "git diff", lines, styled=_color_diff(lines))
 
@@ -306,6 +328,160 @@ async def branch(name: str | None = None, *, ctx: GitContext, stdout: GitOutput)
 async def switch(target: str, *, ctx: GitContext):
     """Switch to an existing branch."""
     _run(ctx, "switch", target)
+
+
+_remote_app = App(name="remote", help="Manage remote repositories.", version_flags=())
+_app.command(_remote_app)
+
+
+def _remote_section(name):
+    from dulwich.refs import Ref, check_ref_format
+
+    encoded = os.fsencode(name)
+    if name.startswith("-") or not check_ref_format(
+        Ref(b"refs/remotes/" + encoded + b"/HEAD")
+    ):
+        raise ShellError(f"invalid remote name {name!r}")
+    return b"remote", encoded
+
+
+def _config_values(config, section, key):
+    try:
+        return list(config.get_multivar(section, key))
+    except KeyError:
+        return []
+
+
+def _remote_urls(config, section, *, push=False):
+    urls = _config_values(config, section, b"pushurl") if push else []
+    return urls or _config_values(config, section, b"url")
+
+
+def _remote_listing(repo, verbose):
+    config = repo.get_config_stack()
+    lines = []
+    for section in sorted(config.sections()):
+        if len(section) != 2 or section[0] != b"remote":
+            continue
+        name = os.fsdecode(section[1])
+        if not verbose:
+            lines.append(name)
+            continue
+        for direction in ("fetch", "push"):
+            for url in _remote_urls(config, section, push=direction == "push"):
+                lines.append(f"{name}\t{os.fsdecode(url)} ({direction})")
+    return lines
+
+
+@_remote_app.default
+async def list_remotes(
+    *,
+    verbose: Annotated[bool, Parameter(name=["--verbose", "-v"])] = False,
+    ctx: GitContext,
+    stdout: GitOutput,
+):
+    """List configured remotes and optionally their URLs."""
+    for line in _run(ctx, _remote_listing, verbose):
+        await stdout.send(line)
+
+
+def _add_remote(repo, name, url):
+    section = _remote_section(name)
+    if repo.get_config_stack().has_section(section):
+        raise ShellError(f"remote {name!r} already exists")
+    config = repo.get_config()
+    config.set(section, b"url", os.fsencode(url))
+    config.set(section, b"fetch", b"+refs/heads/*:refs/remotes/" + section[1] + b"/*")
+    config.write_to_path()
+
+
+@_remote_app.command(name="add")
+async def remote_add(name: str, url: str, *, ctx: GitContext):
+    """Add a remote with the given URL."""
+    _run(ctx, _add_remote, name, url)
+
+
+def _remove_remote(repo, name):
+    from dulwich.refs import Ref
+
+    section = _remote_section(name)
+    config = repo.get_config()
+    if not config.has_section(section):
+        raise ShellError(f"no local remote named {name!r}")
+    del config[section]
+    for branch in list(config.sections()):
+        if len(branch) == 2 and branch[0] == b"branch":
+            for key in (b"remote", b"pushRemote"):
+                if _config_values(config, branch, key) == [section[1]]:
+                    config.remove(branch, key)
+                    if key == b"remote" and _config_values(config, branch, b"merge"):
+                        config.remove(branch, b"merge")
+    config.write_to_path()
+    prefix = b"refs/remotes/" + section[1] + b"/"
+    other_prefixes = tuple(
+        b"refs/remotes/" + other[1] + b"/"
+        for other in repo.get_config_stack().sections()
+        if len(other) == 2
+        and other[0] == b"remote"
+        and other[1] != section[1]
+        and other[1].startswith(section[1] + b"/")
+    )
+    for ref in list(repo.refs.keys()):
+        if ref.startswith(prefix) and not ref.startswith(other_prefixes):
+            repo.refs.remove_if_equals(Ref(ref), None)
+
+
+@_remote_app.command(name="remove", alias="rm")
+async def remote_remove(name: str, *, ctx: GitContext):
+    """Remove a remote and its tracking refs."""
+    _run(ctx, _remove_remote, name)
+
+
+def _get_remote_urls(repo, name, push, all_urls):
+    from dulwich.config import apply_instead_of
+
+    section = _remote_section(name)
+    config = repo.get_config_stack()
+    urls = _remote_urls(config, section, push=push)
+    if not urls:
+        raise ShellError(f"remote {name!r} has no URL")
+    return [
+        apply_instead_of(config, os.fsdecode(url), push=push)
+        for url in (urls if all_urls else urls[:1])
+    ]
+
+
+@_remote_app.command(name="get-url")
+async def remote_get_url(
+    name: str,
+    *,
+    push: bool = False,
+    all: bool = False,
+    ctx: GitContext,
+    stdout: GitOutput,
+):
+    """Show the fetch URL, or the push URL with --push."""
+    for url in _run(ctx, _get_remote_urls, name, push, all):
+        await stdout.send(url)
+
+
+def _set_remote_url(repo, name, url, push):
+    section = _remote_section(name)
+    config = repo.get_config()
+    if not config.has_section(section):
+        raise ShellError(f"no local remote named {name!r}")
+    key = b"pushurl" if push else b"url"
+    remaining = _config_values(config, section, key)[1:]
+    config.set(section, key, os.fsencode(url))
+    for value in remaining:
+        config.add(section, key, value)
+    config.write_to_path()
+
+
+@_remote_app.command(name="set-url")
+async def remote_set_url(name: str, url: str, *, push: bool = False, ctx: GitContext):
+    """Replace the fetch URL, or the push URL with --push."""
+    _run(ctx, _set_remote_url, name, url, push)
 
 
 def _push_branch(repo, ctx, remote, branch, *, set_upstream):
@@ -359,13 +535,10 @@ def _push_branch(repo, ctx, remote, branch, *, set_upstream):
     if set_upstream and not named_remote:
         raise ShellError("--set-upstream requires a configured remote name")
     if named_remote:
-        try:
-            location = os.fsdecode(config.get(remote_section, b"pushurl"))
-        except KeyError:
-            try:
-                location = os.fsdecode(config.get(remote_section, b"url"))
-            except KeyError:
-                raise ShellError(f"remote {remote!r} has no URL") from None
+        urls = _remote_urls(config, remote_section, push=True)
+        if not urls:
+            raise ShellError(f"remote {remote!r} has no URL")
+        location = os.fsdecode(urls[0])
     else:
         location = remote
         if not any(char in remote for char in "/\\:") and remote != ".":
