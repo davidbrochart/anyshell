@@ -48,6 +48,14 @@ supports local repositories within the workspace and desktop HTTP(S) remotes.
 It rejects non-fast-forward updates. In Pyodide, push is limited to local
 repositories on the virtual filesystem.
 
+Desktop pushes run in a worker thread so other panes stay responsive. The
+push command waits for Dulwich to finish updating the remote and local refs.
+
+Use `git fetch` to update remote-tracking branches and `FETCH_HEAD` without
+changing your working tree. Specify a remote and branch with
+`git fetch origin main`. Desktop fetches use the same worker-thread path as
+pushes. In Pyodide, fetch is limited to local repositories.
+
 For a GitHub HTTPS remote, start AnyShell with `GH_TOKEN` or `GITHUB_TOKEN`
 in its environment. With GitHub CLI already signed in, run this from your
 system shell:

@@ -1,5 +1,8 @@
+from pathlib import Path
+from threading import Event as ThreadEvent
 from threading import get_ident
 
+import anyio
 import pytest
 from dulwich import porcelain
 from rich.text import Text
@@ -323,3 +326,93 @@ async def test_git_push_scopes_github_token_to_https_origin(
         "rejected the HTTP credentials" in e.value for e in events if e.kind == "error"
     )
     assert all("dummy" not in str(event.value) for event in events)
+
+
+@pytest.mark.parametrize(
+    ("command", "operation"), [("push", "_push_branch"), ("fetch", "_fetch_branches")]
+)
+async def test_desktop_git_remote_keeps_shell_event_loop_responsive(
+    tmp_path, monkeypatch, command, operation
+):
+    from anyshell import git
+
+    (tmp_path / "work").mkdir()
+    shell = Session(LocalFileSystem(tmp_path))
+    status, events = await run(shell, "cd work; git init")
+    assert status == 0, events
+
+    entered = anyio.Event()
+    release = ThreadEvent()
+    finished = anyio.Event()
+    shell_thread = get_ident()
+
+    def remote_operation(*args, **kwargs):
+        assert get_ident() != shell_thread
+        anyio.from_thread.run_sync(entered.set)
+        assert release.wait(timeout=5)
+        return "Pushed main -> main"
+
+    monkeypatch.setattr(git, operation, remote_operation)
+
+    async def run_in_shell():
+        try:
+            status, events = await run(shell, f"git {command}")
+            assert status == 0, events
+        finally:
+            finished.set()
+
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(run_in_shell)
+        try:
+            with anyio.fail_after(5):
+                await entered.wait()
+            assert not finished.is_set()
+            status, events = await run(Session(), "echo responsive")
+            assert status == 0
+            assert any(event.value == "responsive" for event in events)
+        finally:
+            release.set()
+
+
+async def test_git_fetch_downloads_refs_without_touching_worktree(
+    tmp_path, monkeypatch
+):
+    from dulwich.refs import Ref
+    from dulwich.repo import Repo
+
+    for variable in ("GIT_AUTHOR", "GIT_COMMITTER"):
+        monkeypatch.setenv(f"{variable}_NAME", "AnyShell Test")
+        monkeypatch.setenv(f"{variable}_EMAIL", "test@example.org")
+
+    (tmp_path / "source").mkdir()
+    (tmp_path / "work").mkdir()
+    shell = Session(LocalFileSystem(tmp_path))
+    status, events = await run(
+        shell,
+        "cd source; git init; echo remote > remote.txt; git add remote.txt; "
+        "git commit -m initial; git branch work; git branch extra; "
+        "cd ../work; git init; echo local > local.txt; "
+        "git remote add origin ../missing; git remote set-url --push origin ../missing; "
+        "git remote set-url origin ../source; git fetch origin work",
+    )
+    assert status == 0, events
+    with Repo(tmp_path / "work") as local, Repo(tmp_path / "source") as remote:
+        commit = remote.head()
+        assert local.refs[Ref(b"refs/remotes/origin/work")] == commit
+        assert Ref(b"refs/remotes/origin/extra") not in local.refs
+        assert (
+            (Path(local.controldir()) / "FETCH_HEAD")
+            .read_bytes()
+            .startswith(commit + b"\t\tbranch 'work' of origin")
+        )
+    assert (tmp_path / "work" / "local.txt").read_text() == "local\n"
+    assert not (tmp_path / "work" / "remote.txt").exists()
+
+    status, events = await run(shell, "git fetch")
+    assert status == 0, events
+    with Repo(tmp_path / "work") as local:
+        assert local.refs[Ref(b"refs/remotes/origin/extra")] == commit
+
+    status, events = await run(shell, "git fetch origin missing")
+    assert status == 1
+    assert any("no remote branch" in event.value for event in events)

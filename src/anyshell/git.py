@@ -3,12 +3,14 @@
 import os
 import sys
 from collections.abc import Callable
-from contextlib import aclosing
+from contextlib import aclosing, contextmanager
+from functools import partial
 from io import BytesIO, StringIO
 from pathlib import Path
 from typing import Annotated
 from urllib.parse import urlsplit
 
+import anyio
 from cyclopts import App, Parameter
 from rich.text import Text
 
@@ -484,7 +486,8 @@ async def remote_set_url(name: str, url: str, *, push: bool = False, ctx: GitCon
     _run(ctx, _set_remote_url, name, url, push)
 
 
-def _push_branch(repo, ctx, remote, branch, *, set_upstream):
+@contextmanager
+def _remote_transport(repo, ctx, remote, *, operation):
     from dulwich.client import (
         AbstractHttpGitClient,
         HTTPUnauthorized,
@@ -492,6 +495,71 @@ def _push_branch(repo, ctx, remote, branch, *, set_upstream):
         get_transport_and_path,
     )
     from dulwich.config import apply_instead_of
+    from dulwich.errors import NotGitRepository
+
+    config = repo.get_config_stack()
+    remote_section = (b"remote", os.fsencode(remote))
+    named_remote = config.has_section(remote_section)
+    if named_remote:
+        urls = _remote_urls(config, remote_section, push=operation == "push")
+        if not urls:
+            raise ShellError(f"remote {remote!r} has no URL")
+        location = os.fsdecode(urls[0])
+    else:
+        location = remote
+        if not any(char in remote for char in "/\\:") and remote != ".":
+            raise ShellError(f"no configured remote named {remote!r}")
+
+    parsed = urlsplit(apply_instead_of(config, location, push=operation == "push"))
+    github_https = (
+        parsed.scheme == "https"
+        and parsed.hostname == "github.com"
+        and parsed.port in (None, 443)
+    )
+    credentials = {}
+    if github_https and parsed.password is None:
+        token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+        if token:
+            credentials = {
+                "username": parsed.username or "x-access-token",
+                "password": token,
+            }
+    client, path = get_transport_and_path(
+        location, config=config, operation=operation, **credentials
+    )
+    try:
+        if isinstance(client, LocalGitClient):
+            fs = _local(ctx)
+            if named_remote or parsed.scheme == "file":
+                target = (Path(repo.path) / path).resolve()
+                if not target.is_relative_to(fs.root):
+                    raise ShellError("remote path leaves the workspace")
+            else:
+                target = fs.native_path(ctx.resolve(path))
+            path = os.fspath(target)
+        elif (
+            not isinstance(client, AbstractHttpGitClient)
+            or sys.platform == "emscripten"
+        ):
+            raise ShellError(
+                f"{operation} requires a local repository or desktop HTTP(S) remote"
+            )
+
+        yield client, path, named_remote
+    except HTTPUnauthorized:
+        if github_https and not credentials and parsed.password is None:
+            raise ShellError(
+                "GitHub authentication required; launch AnyShell with GH_TOKEN set"
+            ) from None
+        raise ShellError("the remote rejected the HTTP credentials") from None
+    except NotGitRepository:
+        raise ShellError("no Git repository at the remote path") from None
+    finally:
+        client.close()
+
+
+def _push_branch(repo, ctx, remote, branch, *, set_upstream):
+    from dulwich.client import LocalGitClient
     from dulwich.porcelain import DivergedBranches, check_diverged
     from dulwich.refs import LOCAL_BRANCH_PREFIX, Ref, check_ref_format
     from dulwich.repo import Repo
@@ -531,59 +599,19 @@ def _push_branch(repo, ctx, remote, branch, *, set_upstream):
     except KeyError:
         raise ShellError(f"no commits on local branch {source!r}") from None
 
-    remote_section = (b"remote", os.fsencode(remote))
-    named_remote = config.has_section(remote_section)
-    if set_upstream and not named_remote:
-        raise ShellError("--set-upstream requires a configured remote name")
-    if named_remote:
-        urls = _remote_urls(config, remote_section, push=True)
-        if not urls:
-            raise ShellError(f"remote {remote!r} has no URL")
-        location = os.fsdecode(urls[0])
-    else:
-        location = remote
-        if not any(char in remote for char in "/\\:") and remote != ".":
-            raise ShellError(f"no configured remote named {remote!r}")
-
-    parsed = urlsplit(apply_instead_of(config, location, push=True))
-    github_https = (
-        parsed.scheme == "https"
-        and parsed.hostname == "github.com"
-        and parsed.port in (None, 443)
-    )
-    credentials = {}
-    if github_https and parsed.password is None:
-        token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-        if token:
-            credentials = {
-                "username": parsed.username or "x-access-token",
-                "password": token,
-            }
-    client, path = get_transport_and_path(
-        location, config=config, operation="push", **credentials
-    )
-    try:
+    with _remote_transport(repo, ctx, remote, operation="push") as (
+        client,
+        path,
+        named_remote,
+    ):
+        if set_upstream and not named_remote:
+            raise ShellError("--set-upstream requires a configured remote name")
         if isinstance(client, LocalGitClient):
-            fs = _local(ctx)
-            if named_remote or parsed.scheme == "file":
-                target = (Path(repo.path) / path).resolve()
-                if not target.is_relative_to(fs.root):
-                    raise ShellError("remote path leaves the workspace")
-            else:
-                target = fs.native_path(ctx.resolve(path))
-            with Repo(target) as target_repo:
+            with Repo(path) as target_repo:
                 if not target_repo.bare and _current_branch(target_repo) == os.fsencode(
                     destination
                 ):
                     raise ShellError(f"remote branch {destination!r} is checked out")
-            path = os.fspath(target)
-        elif (
-            not isinstance(client, AbstractHttpGitClient)
-            or sys.platform == "emscripten"
-        ):
-            raise ShellError(
-                "push requires a local repository or desktop HTTP(S) remote"
-            )
 
         def update_refs(refs):
             if remote_ref in refs:
@@ -598,14 +626,6 @@ def _push_branch(repo, ctx, remote, branch, *, set_upstream):
         result = client.send_pack(
             os.fsencode(path), update_refs, repo.generate_pack_data
         )
-    except HTTPUnauthorized:
-        if github_https and not credentials and parsed.password is None:
-            raise ShellError(
-                "GitHub authentication required; launch AnyShell with GH_TOKEN set"
-            ) from None
-        raise ShellError("the remote rejected the HTTP credentials") from None
-    finally:
-        client.close()
     rejection = (result.ref_status or {}).get(remote_ref)
     if rejection is not None:
         raise ShellError(f"push rejected for {destination!r}: {rejection}")
@@ -624,6 +644,15 @@ def _push_branch(repo, ctx, remote, branch, *, set_upstream):
     return f"Pushed {source} -> {destination}"
 
 
+async def _run_remote(ctx, operation, *args, **kwargs):
+    await ctx.checkpoint()
+    perform = partial(_run, ctx, operation, ctx, *args, **kwargs)
+    if sys.platform == "emscripten":
+        return perform()
+    # Keep the command attached until incoming objects and ref updates finish.
+    return await anyio.to_thread.run_sync(perform)
+
+
 @_app.command(name="push")
 async def push(
     remote: str | None = None,
@@ -636,9 +665,102 @@ async def push(
     stdout: GitOutput,
 ):
     """Push a branch to a configured remote or repository path."""
-    await ctx.checkpoint()
-    message = _run(ctx, _push_branch, ctx, remote, branch, set_upstream=set_upstream)
-    await stdout.send(message)
+    await stdout.send(
+        await _run_remote(ctx, _push_branch, remote, branch, set_upstream=set_upstream)
+    )
+
+
+def _fetch_branches(repo, ctx, remote, branch):
+    from dulwich.file import GitFile
+    from dulwich.refs import HEADREF, LOCAL_BRANCH_PREFIX, Ref, check_ref_format
+
+    config = repo.get_config_stack()
+    current = _current_branch(repo)
+    section = (b"branch", current) if current is not None else None
+    tracking_remote = _config_values(config, section, b"remote") if section else []
+    remote = remote or (
+        os.fsdecode(tracking_remote[0]) if tracking_remote else "origin"
+    )
+    merge = (
+        _config_values(config, section, b"merge")
+        if section and tracking_remote == [os.fsencode(remote)]
+        else []
+    )
+    selected = None
+    if branch is not None:
+        selected = Ref(
+            LOCAL_BRANCH_PREFIX + os.fsencode(branch.removeprefix("refs/heads/"))
+        )
+        if not check_ref_format(selected):
+            raise ShellError(f"invalid remote branch {branch!r}")
+
+    def wanted_branches(refs, depth=None):
+        if selected is not None and not refs.get(selected):
+            raise ShellError(f"no remote branch named {branch!r}")
+        heads = {
+            ref: sha
+            for ref, sha in refs.items()
+            if sha is not None
+            and ref.startswith(LOCAL_BRANCH_PREFIX)
+            and (selected is None or ref == selected)
+        }
+        return repo.object_store.determine_wants_all(heads, depth=depth)
+
+    with _remote_transport(repo, ctx, remote, operation="fetch") as (
+        client,
+        path,
+        named_remote,
+    ):
+        fetched = client.fetch(
+            os.fsencode(path),
+            repo,
+            determine_wants=wanted_branches,
+            ref_prefix=[selected] if selected else [HEADREF, LOCAL_BRANCH_PREFIX],
+        )
+
+    heads = {
+        Ref(ref.removeprefix(LOCAL_BRANCH_PREFIX)): sha
+        for ref, sha in fetched.refs.items()
+        if sha is not None
+        and ref.startswith(LOCAL_BRANCH_PREFIX)
+        and (selected is None or ref == selected)
+    }
+    label = os.fsencode(remote) if named_remote else b"remote repository"
+    upstream = selected or (merge[0] if merge else (fetched.symrefs or {}).get(HEADREF))
+    merge_name = (
+        upstream.removeprefix(LOCAL_BRANCH_PREFIX) if upstream is not None else None
+    )
+    contents = b"".join(
+        sha
+        + b"\t"
+        + (b"" if name == merge_name else b"not-for-merge")
+        + b"\tbranch '"
+        + name
+        + b"' of "
+        + label
+        + b"\n"
+        for name, sha in sorted(
+            heads.items(), key=lambda item: (item[0] != merge_name, item[0])
+        )
+    )
+    if named_remote:
+        repo.refs.import_refs(Ref(b"refs/remotes/" + os.fsencode(remote)), heads)
+    with GitFile(Path(repo.controldir()) / "FETCH_HEAD", "wb") as stream:
+        stream.write(contents)
+    count = len(heads)
+    return f"Fetched {count} {'branch' if count == 1 else 'branches'}"
+
+
+@_app.command(name="fetch")
+async def fetch(
+    remote: str | None = None,
+    branch: str | None = None,
+    *,
+    ctx: GitContext,
+    stdout: GitOutput,
+):
+    """Fetch remote branches without changing the working tree."""
+    await stdout.send(await _run_remote(ctx, _fetch_branches, remote, branch))
 
 
 GIT_COMMAND = Command("git", _DESCRIPTION, _app)
