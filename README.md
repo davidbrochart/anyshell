@@ -36,6 +36,13 @@ and `git ls-files` emit text that can feed pipelines and redirections.
 The browser demo stores repositories on Pyodide's virtual filesystem and
 commits skip shell hooks there.
 
+Use `git push origin main` to push a branch and `git push -u origin main` to
+set its upstream. With no arguments, `git push` uses the current branch and
+its upstream, or the branch of the same name on `origin`. The built-in
+supports local repositories within the workspace and desktop HTTP(S) remotes.
+It rejects non-fast-forward updates. In Pyodide, push is limited to local
+repositories on the virtual filesystem.
+
 ### External command plugins
 
 Packages can register commands through the `anyshell.commands` entry-point

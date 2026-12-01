@@ -5,7 +5,9 @@ import sys
 from collections.abc import Callable
 from contextlib import aclosing
 from io import BytesIO, StringIO
+from pathlib import Path
 from typing import Annotated
+from urllib.parse import urlsplit
 
 from cyclopts import App, Parameter
 from rich.text import Text
@@ -304,6 +306,144 @@ async def branch(name: str | None = None, *, ctx: GitContext, stdout: GitOutput)
 async def switch(target: str, *, ctx: GitContext):
     """Switch to an existing branch."""
     _run(ctx, "switch", target)
+
+
+def _push_branch(repo, ctx, remote, branch, *, set_upstream):
+    from dulwich.client import (
+        AbstractHttpGitClient,
+        LocalGitClient,
+        get_transport_and_path,
+    )
+    from dulwich.config import apply_instead_of
+    from dulwich.porcelain import DivergedBranches, check_diverged
+    from dulwich.refs import LOCAL_BRANCH_PREFIX, Ref, check_ref_format
+    from dulwich.repo import Repo
+
+    config = repo.get_config_stack()
+    source, separator, destination = (branch or "HEAD").partition(":")
+    if source == "HEAD":
+        current = _current_branch(repo)
+        if current is None:
+            raise ShellError("HEAD is detached; specify a branch to push")
+        source = os.fsdecode(current)
+    source = source.removeprefix("refs/heads/")
+    branch_section = (b"branch", os.fsencode(source))
+    try:
+        tracking_remote = os.fsdecode(config.get(branch_section, b"remote"))
+    except KeyError:
+        tracking_remote = None
+    remote = remote or tracking_remote or "origin"
+    if not separator:
+        destination = source
+        if branch is None and remote == tracking_remote:
+            try:
+                destination = os.fsdecode(
+                    config.get(branch_section, b"merge").removeprefix(
+                        LOCAL_BRANCH_PREFIX
+                    )
+                )
+            except KeyError:
+                pass
+    destination = destination.removeprefix("refs/heads/")
+    local_ref = Ref(LOCAL_BRANCH_PREFIX + os.fsencode(source))
+    remote_ref = Ref(LOCAL_BRANCH_PREFIX + os.fsencode(destination))
+    if not check_ref_format(local_ref) or not check_ref_format(remote_ref):
+        raise ShellError("specify a local branch or SOURCE:DESTINATION")
+    try:
+        commit_id = repo.refs[local_ref]
+    except KeyError:
+        raise ShellError(f"no commits on local branch {source!r}") from None
+
+    remote_section = (b"remote", os.fsencode(remote))
+    named_remote = config.has_section(remote_section)
+    if set_upstream and not named_remote:
+        raise ShellError("--set-upstream requires a configured remote name")
+    if named_remote:
+        try:
+            location = os.fsdecode(config.get(remote_section, b"pushurl"))
+        except KeyError:
+            try:
+                location = os.fsdecode(config.get(remote_section, b"url"))
+            except KeyError:
+                raise ShellError(f"remote {remote!r} has no URL") from None
+    else:
+        location = remote
+        if not any(char in remote for char in "/\\:") and remote != ".":
+            raise ShellError(f"no configured remote named {remote!r}")
+
+    parsed = urlsplit(apply_instead_of(config, location, push=True))
+    client, path = get_transport_and_path(location, config=config, operation="push")
+    try:
+        if isinstance(client, LocalGitClient):
+            fs = _local(ctx)
+            if named_remote or parsed.scheme == "file":
+                target = (Path(repo.path) / path).resolve()
+                if not target.is_relative_to(fs.root):
+                    raise ShellError("remote path leaves the workspace")
+            else:
+                target = fs.native_path(ctx.resolve(path))
+            with Repo(target) as target_repo:
+                if not target_repo.bare and _current_branch(target_repo) == os.fsencode(
+                    destination
+                ):
+                    raise ShellError(f"remote branch {destination!r} is checked out")
+            path = os.fspath(target)
+        elif (
+            not isinstance(client, AbstractHttpGitClient)
+            or sys.platform == "emscripten"
+        ):
+            raise ShellError(
+                "push requires a local repository or desktop HTTP(S) remote"
+            )
+
+        def update_refs(refs):
+            if remote_ref in refs:
+                try:
+                    check_diverged(repo, refs[remote_ref], commit_id)
+                except DivergedBranches:
+                    raise ShellError(
+                        f"push rejected for {destination!r} (non-fast-forward)"
+                    ) from None
+            return {remote_ref: commit_id}
+
+        result = client.send_pack(
+            os.fsencode(path), update_refs, repo.generate_pack_data
+        )
+    finally:
+        client.close()
+    rejection = (result.ref_status or {}).get(remote_ref)
+    if rejection is not None:
+        raise ShellError(f"push rejected for {destination!r}: {rejection}")
+
+    if named_remote:
+        repo.refs[
+            Ref(
+                b"refs/remotes/" + os.fsencode(remote) + b"/" + os.fsencode(destination)
+            )
+        ] = commit_id
+        if set_upstream:
+            local_config = repo.get_config()
+            local_config.set(branch_section, b"remote", os.fsencode(remote))
+            local_config.set(branch_section, b"merge", remote_ref)
+            local_config.write_to_path()
+    return f"Pushed {source} -> {destination}"
+
+
+@_app.command(name="push")
+async def push(
+    remote: str | None = None,
+    branch: str | None = None,
+    *,
+    set_upstream: Annotated[
+        bool, Parameter(name=["--set-upstream", "-u"], help="Track the pushed branch.")
+    ] = False,
+    ctx: GitContext,
+    stdout: GitOutput,
+):
+    """Push a branch to a configured remote or repository path."""
+    await ctx.checkpoint()
+    message = _run(ctx, _push_branch, ctx, remote, branch, set_upstream=set_upstream)
+    await stdout.send(message)
 
 
 GIT_COMMAND = Command("git", _DESCRIPTION, _app)

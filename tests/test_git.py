@@ -160,3 +160,53 @@ async def test_git_calls_porcelain_on_the_shell_thread(tmp_path, monkeypatch):
     assert (tmp_path / "patch.txt").read_text().splitlines() == [
         line.plain if isinstance(line, Text) else line for line in pages[-1]
     ]
+
+
+async def test_git_push_updates_remote_and_tracks_renamed_branch(tmp_path, monkeypatch):
+    from dulwich.refs import Ref
+    from dulwich.repo import Repo
+
+    for variable in ("GIT_AUTHOR", "GIT_COMMITTER"):
+        monkeypatch.setenv(f"{variable}_NAME", "AnyShell Test")
+        monkeypatch.setenv(f"{variable}_EMAIL", "test@example.org")
+
+    (tmp_path / "work").mkdir()
+    (tmp_path / "remote").mkdir()
+    shell = Session(LocalFileSystem(tmp_path))
+    status, events = await run(
+        shell,
+        "git init --bare remote; cd work; git init; echo first > file; "
+        "git add file; git commit -m first; git branch work; git switch work",
+    )
+    assert status == 0, events
+    with Repo(tmp_path / "work") as local:
+        config = local.get_config()
+        config.set((b"remote", b"origin"), b"url", b"../remote")
+        config.write_to_path()
+
+    status, events = await run(shell, "git push -u origin HEAD:published")
+    assert status == 0, events
+    with Repo(tmp_path / "work") as local, Repo(tmp_path / "remote") as remote:
+        first_commit = local.head()
+        assert remote.refs[Ref(b"refs/heads/published")] == first_commit
+        assert local.refs[Ref(b"refs/remotes/origin/published")] == first_commit
+        config = local.get_config()
+        assert config.get((b"branch", b"work"), b"remote") == b"origin"
+        assert config.get((b"branch", b"work"), b"merge") == b"refs/heads/published"
+
+    status, events = await run(
+        shell, "echo second > file; git add file; git commit -m second; git push"
+    )
+    assert status == 0, events
+    with Repo(tmp_path / "work") as local, Repo(tmp_path / "remote") as remote:
+        latest = local.head()
+        assert latest != first_commit
+        assert remote.refs[Ref(b"refs/heads/published")] == latest
+        local.refs[Ref(b"refs/heads/work")] = first_commit
+
+    status, events = await run(shell, "git push")
+    assert status == 1
+    assert any("non-fast-forward" in event.value for event in events)
+    with Repo(tmp_path / "work") as local, Repo(tmp_path / "remote") as remote:
+        assert remote.refs[Ref(b"refs/heads/published")] == latest
+        assert local.refs[Ref(b"refs/remotes/origin/published")] == latest
