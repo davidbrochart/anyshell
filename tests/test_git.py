@@ -1,5 +1,6 @@
 from threading import get_ident
 
+import pytest
 from dulwich import porcelain
 from rich.text import Text
 
@@ -274,3 +275,51 @@ async def test_git_diff_compares_ancestor_to_working_tree_or_commit(
     status, events = await run(shell, "git diff HEAD~99")
     assert status == 1
     assert any("unknown or invalid commit revision" in event.value for event in events)
+
+
+@pytest.mark.parametrize(
+    ("url", "expected_credentials"),
+    [
+        (
+            "https://github.com/example/repo",
+            {"username": "x-access-token", "password": "dummy"},
+        ),
+        ("https://example.test/repo", {}),
+        ("http://github.com/example/repo", {}),
+        ("https://github.com:8443/example/repo", {}),
+    ],
+)
+async def test_git_push_scopes_github_token_to_https_origin(
+    tmp_path, monkeypatch, url, expected_credentials
+):
+    from dulwich import client
+
+    for variable in ("GIT_AUTHOR", "GIT_COMMITTER"):
+        monkeypatch.setenv(f"{variable}_NAME", "AnyShell Test")
+        monkeypatch.setenv(f"{variable}_EMAIL", "test@example.org")
+    monkeypatch.setenv("GH_TOKEN", "dummy")
+    original_transport = client.get_transport_and_path
+
+    def transport(location, *, config, operation, **credentials):
+        assert credentials == expected_credentials
+        git_client, path = original_transport(
+            location, config=config, operation=operation
+        )
+
+        def reject(*args):
+            raise client.HTTPUnauthorized(None, location)
+
+        monkeypatch.setattr(git_client, "send_pack", reject)
+        return git_client, path
+
+    monkeypatch.setattr(client, "get_transport_and_path", transport)
+    session = Session(LocalFileSystem(tmp_path))
+    status, events = await run(
+        session,
+        f"git init; echo content > file; git add file; git commit -m initial; git push {url}",
+    )
+    assert status == 1
+    assert any(
+        "rejected the HTTP credentials" in e.value for e in events if e.kind == "error"
+    )
+    assert all("dummy" not in str(event.value) for event in events)

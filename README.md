@@ -48,6 +48,14 @@ supports local repositories within the workspace and desktop HTTP(S) remotes.
 It rejects non-fast-forward updates. In Pyodide, push is limited to local
 repositories on the virtual filesystem.
 
+For a GitHub HTTPS remote, start AnyShell with `GH_TOKEN` or `GITHUB_TOKEN`
+in its environment. With GitHub CLI already signed in, run this from your
+system shell:
+
+```sh
+GH_TOKEN="$(gh auth token --hostname github.com)" uv run anyshell
+```
+
 ### External command plugins
 
 Packages can register commands through the `anyshell.commands` entry-point

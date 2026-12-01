@@ -487,6 +487,7 @@ async def remote_set_url(name: str, url: str, *, push: bool = False, ctx: GitCon
 def _push_branch(repo, ctx, remote, branch, *, set_upstream):
     from dulwich.client import (
         AbstractHttpGitClient,
+        HTTPUnauthorized,
         LocalGitClient,
         get_transport_and_path,
     )
@@ -545,7 +546,22 @@ def _push_branch(repo, ctx, remote, branch, *, set_upstream):
             raise ShellError(f"no configured remote named {remote!r}")
 
     parsed = urlsplit(apply_instead_of(config, location, push=True))
-    client, path = get_transport_and_path(location, config=config, operation="push")
+    github_https = (
+        parsed.scheme == "https"
+        and parsed.hostname == "github.com"
+        and parsed.port in (None, 443)
+    )
+    credentials = {}
+    if github_https and parsed.password is None:
+        token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+        if token:
+            credentials = {
+                "username": parsed.username or "x-access-token",
+                "password": token,
+            }
+    client, path = get_transport_and_path(
+        location, config=config, operation="push", **credentials
+    )
     try:
         if isinstance(client, LocalGitClient):
             fs = _local(ctx)
@@ -582,6 +598,12 @@ def _push_branch(repo, ctx, remote, branch, *, set_upstream):
         result = client.send_pack(
             os.fsencode(path), update_refs, repo.generate_pack_data
         )
+    except HTTPUnauthorized:
+        if github_https and not credentials and parsed.password is None:
+            raise ShellError(
+                "GitHub authentication required; launch AnyShell with GH_TOKEN set"
+            ) from None
+        raise ShellError("the remote rejected the HTTP credentials") from None
     finally:
         client.close()
     rejection = (result.ref_status or {}).get(remote_ref)
