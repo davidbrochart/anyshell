@@ -186,7 +186,7 @@ async def test_listing_explicit_file_paths(filesystem):
 
 
 @pytest.mark.parametrize("width", [40, 70, 120])
-@pytest.mark.parametrize("source", ["ls -h", "ls --help", "help ls"])
+@pytest.mark.parametrize("source", ["ls --help", "help ls"])
 async def test_help_uses_requested_output_width(source, width):
     result, lines, _ = await execute(Session(), source, output_width=width)
     assert result.status == 0
@@ -199,7 +199,7 @@ async def test_output_width_must_be_positive():
     session = Session()
     for width in (0, -1):
         with pytest.raises(ValueError, match="output_width must be positive"):
-            await execute(session, "ls -h", output_width=width)
+            await execute(session, "ls --help", output_width=width)
     assert not session.running and not session.history
 
 
@@ -207,7 +207,7 @@ def test_headless_help_uses_terminal_columns(tmp_path):
     import os
 
     result = subprocess.run(
-        [sys.executable, "-m", "anyshell", "--root", str(tmp_path), "-c", "ls -h"],
+        [sys.executable, "-m", "anyshell", "--root", str(tmp_path), "-c", "ls --help"],
         env={**os.environ, "COLUMNS": "60", "PYTHONIOENCODING": "utf-8"},
         capture_output=True,
         text=True,

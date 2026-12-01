@@ -7,7 +7,7 @@ import errno
 import posixpath
 import shutil
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from io import StringIO
 from pathlib import Path
 from typing import Literal, Protocol
@@ -35,6 +35,47 @@ class FileSystem(Protocol):
     def copy(
         self, source: str, destination: str, *, recursive: bool = False
     ) -> None: ...
+
+
+def replace_text(
+    fs: FileSystem, path: str, replacements: Sequence[tuple[str, str]]
+) -> tuple[str, str]:
+    """Apply unique exact replacements, returning LF-normalized text for diffs."""
+    raw = fs.read_text(path)
+    bom = "\ufeff" if raw.startswith("\ufeff") else ""
+    original = raw.removeprefix(bom)
+    first_newline = original.find("\n")
+    crlf = first_newline > 0 and original[first_newline - 1] == "\r"
+
+    def normalize(text: str) -> str:
+        return text.replace("\r\n", "\n").replace("\r", "\n")
+
+    original = normalize(original)
+    spans = []
+    for index, (old, new) in enumerate(replacements, 1):
+        old = normalize(old)
+        if not old:
+            raise ValueError(f"replacement {index} has empty search text")
+        start = original.find(old)
+        if start < 0:
+            raise ValueError(f"replacement {index} did not match in {path}")
+        if original.find(old, start + 1) >= 0:
+            raise ValueError(f"replacement {index} matches more than once in {path}")
+        spans.append((start, start + len(old), normalize(new)))
+
+    parts = []
+    end = 0
+    for start, stop, new in sorted(spans):
+        if start < end:
+            raise ValueError(f"replacements overlap in {path}")
+        parts.extend((original[end:start], new))
+        end = stop
+    parts.append(original[end:])
+    updated = "".join(parts)
+    if original == updated:
+        raise ValueError(f"no changes made to {path}")
+    fs.write_text(path, bom + (updated.replace("\n", "\r\n") if crlf else updated))
+    return original, updated
 
 
 def _validate_transfer(fs: FileSystem, source: str, destination: str) -> bool:
@@ -221,7 +262,8 @@ class LocalFileSystem(_ObservableFileSystem):
         if not self.root.is_dir():
             raise NotADirectoryError(str(root))
 
-    def _path(self, path: str) -> Path:
+    def native_path(self, path: str) -> Path:
+        """Resolve a logical path to a native path within the workspace root."""
         try:
             candidate = (self.root / path.lstrip("/")).resolve()
         except RuntimeError as error:
@@ -232,6 +274,8 @@ class LocalFileSystem(_ObservableFileSystem):
         if not candidate.is_relative_to(self.root):
             raise PermissionError("path leaves the workspace")
         return candidate
+
+    _path = native_path
 
     def _watch_path(self, path: str) -> str:
         return resolve_path("/", self._path(path).relative_to(self.root).as_posix())

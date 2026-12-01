@@ -1,16 +1,16 @@
 # Anyshell
 
 An async shell whose commands are Python functions. The engine is independent of
-its optional Anytext widget: both can run locally on the desktop or in Pyodide.
+its Anytext widget: both can run locally on the desktop or in Pyodide.
 Built-in commands run in-process. Optional command plugins may start external
 services.
 
 ## Run it
 
 ```sh
-uv sync --extra anytext --extra trio
-uv run --extra anytext anyshell
-uv run --extra anytext --extra trio anyshell --backend trio
+uv sync --extra trio
+uv run anyshell
+uv run --extra trio anyshell --backend trio
 uv run anyshell -c 'ls | where type file | select name | sort'
 ```
 
@@ -59,9 +59,13 @@ list of names to select specific plugins. Use `disabled=["mytools"]` to exclude
 plugins. Constructing a `Session` alone does
 not load plugins.
 
+Plugin commands can use `ctx.open_view()` to mount a widget in the active pane.
+Use `ctx.shell_session` for operations that run after the command returns,
+and `LocalFileSystem.native_path()` to resolve a workspace path for a native API.
+
 The prompt is inline by default: it follows the latest output in a shared scrollback
 area. Typing or completing a command brings it back into view. For a fixed bottom
-editor, run `uv run --extra anytext anyshell --prompt-position bottom` or construct
+editor, run `uv run anyshell --prompt-position bottom` or construct
 `Shell(session, prompt_position="bottom")`. Both `Shell` and `ShellApp` accept
 `prompt_position="inline"` or `prompt_position="bottom"`.
 
@@ -103,6 +107,7 @@ ends the session and cancels its background jobs. Embedded hosts can handle the
 
 The widget provides a scrollable transcript, Up/Down history, Tab completion for
 command names, options, and unquoted paths, Ctrl+C cancellation, and Ctrl+Q to quit the demo.
+Press Ctrl+L at the prompt to clear the active pane’s transcript.
 Press Ctrl+R to open a history-search popup, like Tab completion. Type to filter
 the current session's history by substring, use Up/Down to select a result, or
 press Ctrl+R again for older matches. Enter or Tab puts the match
@@ -183,6 +188,10 @@ stream text lines. `sort` buffers its input. A failure in any stage fails the
 pipeline. Filesystem mutations, `cd`, and `clear` run outside pipelines.
 
 `ls -l` (`--long`) displays type, byte size, modification time in UTC, and name.
+Combine short options as in `ls -lrtha` to include hidden entries and show
+long output in oldest-first order with human-readable sizes in the terminal.
+`-t` sorts newest first, `-r` reverses the order, and `-h` changes the size display.
+Pipelines still receive numeric byte counts. Use `ls --help` for option help.
 Its pipeline records include `size` and `modified` (Unix seconds); directory size
 is `None`. `ls -a` (`--all`) includes hidden entries, and flags combine as `-la`.
 `grep -i` ignores case and `sort -r` reverses the order.
@@ -484,9 +493,11 @@ the focused editor can handle that key first, as `ShellApp` does.
 
 The editor uses the session filesystem on desktop and in the thread-free browser.
 New files are created when saved. Browser files remain in memory until reload.
-Headless `-c` execution reports that an interactive frontend is required; `edit`
-cannot run in a pipeline. Other frontends can handle the `edit` event's
-`EditRequest`, mark it `handled`, and return after their editor closes.
+Use `edit PATH --replace OLD NEW` to replace text without opening the editor.
+Repeat `--replace` for several changes. Each search string must match exactly
+once, and the matches must not overlap. AnyShell validates every match before
+writing. The interactive form requires a frontend, and `edit` runs outside
+pipelines.
 
 ## Use the engine
 
@@ -630,11 +641,11 @@ and the demo runs with threads disabled. Internet access is needed on first load
 
 ## Development
 
-The UI uses Anytext 9.2.1 or newer from PyPI; no sibling checkout is required:
+The UI uses Anytext 9.4.0 or newer from PyPI; no sibling checkout is required:
 
 ```sh
 uv sync --all-extras
-uv run --extra anytext anyshell
+uv run anyshell
 ```
 
 ```sh
@@ -657,8 +668,8 @@ npm test
 To test a local Anytext checkout, pass `--anytext-source ../anytext` to the
 browser builder.
 
-Async engine and widget tests run on both asyncio and Trio. The engine depends
-on AnyIO and Cyclopts; install `anyshell[anytext]` for the UI and `anyshell[trio]` for Trio.
+Async engine and widget tests run on both asyncio and Trio. Anytext is installed with
+AnyShell. Install `anyshell[trio]` to use the Trio backend.
 
 The browser terminal scaffolding is adapted from Anytext's MIT-licensed browser demo.
 

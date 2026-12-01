@@ -154,6 +154,30 @@ async def test_inline_prompt_geometry_scrolling_and_clear():
         assert command_input.region.y == viewport.content_region.y
 
 
+@pytest.mark.parametrize("prompt_position", ["inline", "bottom"])
+async def test_ctrl_l_clears_transcript_and_preserves_draft(prompt_position):
+    from anytext.widgets import RichLog
+
+    app = ShellApp(prompt_position=prompt_position)
+    async with app.run_test() as pilot:
+        shell = app.query_one(Shell)
+        editor = shell.query_one(CommandInput)
+        transcript = shell.query_one(RichLog)
+        editor.value = "echo previous"
+        await pilot.press("enter")
+        await wait_until(lambda: not shell._busy and bool(transcript.lines))
+
+        editor.value = "echo unfinished"
+        editor.cursor_position = 4
+        await pilot.press("ctrl+l")
+
+        assert not transcript.lines
+        assert not shell.output
+        assert editor.value == "echo unfinished"
+        assert editor.cursor_position == 4
+        assert shell.session.history == ["echo previous"]
+
+
 def test_prompt_position_validation():
     with pytest.raises(ValueError, match="prompt_position"):
         Shell(prompt_position="other")
@@ -356,7 +380,7 @@ async def test_help_fits_transcript_width_after_resize(prompt_position):
     async with app.run_test(size=(60, 24)) as pilot:
         shell = app.query_one(Shell)
         editor = app.query_one(CommandInput)
-        for width, source in ((60, "ls -h"), (140, "help ls"), (70, "ls --help")):
+        for width, source in ((60, "ls --help"), (140, "help ls"), (70, "ls --help")):
             await pilot.resize_terminal(width, 24)
             await pilot.pause()
             editor.value = "clear"

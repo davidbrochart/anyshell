@@ -138,6 +138,8 @@ class ShellWorkspace(Widget):
             target = pane.query_one(FileEditor).query_one("#file-text")
         elif pane.query(Pager):
             target = pane.query_one(Pager)
+        elif pane._active_view is not None and pane._active_view.can_focus:
+            target = pane._active_view
         elif pane._busy and pane.prompt_position == "inline":
             target = pane.query_one(RunningCursor)
         else:
