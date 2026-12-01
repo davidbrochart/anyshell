@@ -77,10 +77,12 @@ class ViewRequest:
 
     open(host_app) owns services for the widget's lifetime. The widget exposes
     an AnyIO closed event. Frontends mount it, wait for closure, then remove it.
+    With after_command, the frontend starts that lifecycle once execution returns.
     """
 
     open: Callable[[Any], AbstractAsyncContextManager[Any]]
     handled: bool = False
+    after_command: bool = False
 
 
 @dataclass
@@ -90,15 +92,20 @@ class Context:
     output_width: int = 88
 
     @property
+    def shell_session(self) -> Session:
+        """Return the shell that owns this command, for work after the command exits."""
+        return self.session._owner
+
+    @property
     def fs(self) -> FileSystem:
         return self.session.filesystem
 
     def resolve(self, path: str) -> str:
         return resolve_path(self.session.cwd, path)
 
-    async def open_view(self, factory):
+    async def open_view(self, factory, *, after_command: bool = False):
         """Ask the frontend to host an interactive view and its services."""
-        request = ViewRequest(factory)
+        request = ViewRequest(factory, after_command=after_command)
         await self.emit(Event("view", request))
         if not request.handled:
             raise ShellError("interactive views require an Anytext frontend")
@@ -132,6 +139,7 @@ class Command:
     description: str
     run: Callable[..., Any] | ArgumentParser
     standalone: bool = False
+    help_flags: tuple[str, ...] = ("--help", "-h")
     _parser: ArgumentParser = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -142,6 +150,7 @@ class Command:
             name=self.name,
             help=self.description,
             version_flags=(),
+            help_flags=self.help_flags,
             default_parameter=Parameter(parse=r"^(?!(ctx|context|stdin|stdout)$)"),
         )
         parser.default(self.run)

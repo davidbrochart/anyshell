@@ -1,5 +1,9 @@
+from pathlib import Path
+from threading import Event as ThreadEvent
 from threading import get_ident
 
+import anyio
+import pytest
 from dulwich import porcelain
 from rich.text import Text
 
@@ -160,3 +164,255 @@ async def test_git_calls_porcelain_on_the_shell_thread(tmp_path, monkeypatch):
     assert (tmp_path / "patch.txt").read_text().splitlines() == [
         line.plain if isinstance(line, Text) else line for line in pages[-1]
     ]
+
+
+async def test_git_push_updates_remote_and_tracks_renamed_branch(tmp_path, monkeypatch):
+    from dulwich.refs import Ref
+    from dulwich.repo import Repo
+
+    for variable in ("GIT_AUTHOR", "GIT_COMMITTER"):
+        monkeypatch.setenv(f"{variable}_NAME", "AnyShell Test")
+        monkeypatch.setenv(f"{variable}_EMAIL", "test@example.org")
+
+    (tmp_path / "work").mkdir()
+    (tmp_path / "remote").mkdir()
+    shell = Session(LocalFileSystem(tmp_path))
+    status, events = await run(
+        shell,
+        "git init --bare remote; cd work; git init; echo first > file; "
+        "git add file; git commit -m first; git branch work; git switch work",
+    )
+    assert status == 0, events
+    status, events = await run(
+        shell, "git remote add origin ../remote; git push -u origin HEAD:published"
+    )
+    assert status == 0, events
+    with Repo(tmp_path / "work") as local, Repo(tmp_path / "remote") as remote:
+        first_commit = local.head()
+        assert remote.refs[Ref(b"refs/heads/published")] == first_commit
+        assert local.refs[Ref(b"refs/remotes/origin/published")] == first_commit
+        config = local.get_config()
+        assert config.get((b"branch", b"work"), b"remote") == b"origin"
+        assert config.get((b"branch", b"work"), b"merge") == b"refs/heads/published"
+
+    status, events = await run(
+        shell, "echo second > file; git add file; git commit -m second; git push"
+    )
+    assert status == 0, events
+    with Repo(tmp_path / "work") as local, Repo(tmp_path / "remote") as remote:
+        latest = local.head()
+        assert latest != first_commit
+        assert remote.refs[Ref(b"refs/heads/published")] == latest
+        local.refs[Ref(b"refs/heads/work")] = first_commit
+
+    status, events = await run(shell, "git push")
+    assert status == 1
+    assert any("non-fast-forward" in event.value for event in events)
+    with Repo(tmp_path / "work") as local, Repo(tmp_path / "remote") as remote:
+        assert remote.refs[Ref(b"refs/heads/published")] == latest
+        assert local.refs[Ref(b"refs/remotes/origin/published")] == latest
+
+
+async def test_git_remote_configures_fetch_and_push_urls(tmp_path):
+    shell = Session(LocalFileSystem(tmp_path))
+    status, events = await run(shell, "git init; git remote")
+    assert status == 0
+    assert not [event for event in events if event.kind == "output"]
+
+    status, events = await run(
+        shell,
+        "git remote add origin ../upstream; "
+        "git remote set-url origin ../fetch; "
+        "git remote set-url --push origin ../push; "
+        "git remote; git remote -v; git remote get-url origin; "
+        "git remote get-url --push origin",
+    )
+    assert status == 0, events
+    assert [event.value for event in events if event.kind == "output"] == [
+        "origin",
+        "origin\t../fetch (fetch)",
+        "origin\t../push (push)",
+        "../fetch",
+        "../push",
+    ]
+
+    status, events = await run(shell, "git remote add origin duplicate")
+    assert status == 1
+    assert any("already exists" in event.value for event in events)
+    status, events = await run(shell, "git remote rm origin; git remote")
+    assert status == 0, events
+    assert not [event for event in events if event.kind == "output"]
+
+
+async def test_git_diff_compares_ancestor_to_working_tree_or_commit(
+    tmp_path, monkeypatch
+):
+    for variable in ("GIT_AUTHOR", "GIT_COMMITTER"):
+        monkeypatch.setenv(f"{variable}_NAME", "AnyShell Test")
+        monkeypatch.setenv(f"{variable}_EMAIL", "test@example.org")
+
+    shell = Session(LocalFileSystem(tmp_path))
+    status, events = await run(
+        shell,
+        "git init; echo initial > file; git add file; git commit -m initial; "
+        "echo committed >> file; git add file; git commit -m second; "
+        "echo staged >> file; git add file; echo unstaged >> file",
+    )
+    assert status == 0, events
+
+    for command, expected in (
+        ("git diff HEAD~1", ["+committed", "+staged", "+unstaged"]),
+        ("git diff --cached HEAD^", ["+committed", "+staged"]),
+        ("git diff HEAD~1 HEAD", ["+committed"]),
+    ):
+        status, events = await run(shell, command)
+        assert status == 0, events
+        assert [
+            event.value
+            for event in events
+            if event.kind == "output"
+            and event.value.startswith("+")
+            and not event.value.startswith("+++")
+        ] == expected
+
+    status, events = await run(shell, "git diff HEAD~99")
+    assert status == 1
+    assert any("unknown or invalid commit revision" in event.value for event in events)
+
+
+@pytest.mark.parametrize(
+    ("url", "expected_credentials"),
+    [
+        (
+            "https://github.com/example/repo",
+            {"username": "x-access-token", "password": "dummy"},
+        ),
+        ("https://example.test/repo", {}),
+        ("http://github.com/example/repo", {}),
+        ("https://github.com:8443/example/repo", {}),
+    ],
+)
+async def test_git_push_scopes_github_token_to_https_origin(
+    tmp_path, monkeypatch, url, expected_credentials
+):
+    from dulwich import client
+
+    for variable in ("GIT_AUTHOR", "GIT_COMMITTER"):
+        monkeypatch.setenv(f"{variable}_NAME", "AnyShell Test")
+        monkeypatch.setenv(f"{variable}_EMAIL", "test@example.org")
+    monkeypatch.setenv("GH_TOKEN", "dummy")
+    original_transport = client.get_transport_and_path
+
+    def transport(location, *, config, operation, **credentials):
+        assert credentials == expected_credentials
+        git_client, path = original_transport(
+            location, config=config, operation=operation
+        )
+
+        def reject(*args):
+            raise client.HTTPUnauthorized(None, location)
+
+        monkeypatch.setattr(git_client, "send_pack", reject)
+        return git_client, path
+
+    monkeypatch.setattr(client, "get_transport_and_path", transport)
+    session = Session(LocalFileSystem(tmp_path))
+    status, events = await run(
+        session,
+        f"git init; echo content > file; git add file; git commit -m initial; git push {url}",
+    )
+    assert status == 1
+    assert any(
+        "rejected the HTTP credentials" in e.value for e in events if e.kind == "error"
+    )
+    assert all("dummy" not in str(event.value) for event in events)
+
+
+@pytest.mark.parametrize(
+    ("command", "operation"), [("push", "_push_branch"), ("fetch", "_fetch_branches")]
+)
+async def test_desktop_git_remote_keeps_shell_event_loop_responsive(
+    tmp_path, monkeypatch, command, operation
+):
+    from anyshell import git
+
+    (tmp_path / "work").mkdir()
+    shell = Session(LocalFileSystem(tmp_path))
+    status, events = await run(shell, "cd work; git init")
+    assert status == 0, events
+
+    entered = anyio.Event()
+    release = ThreadEvent()
+    finished = anyio.Event()
+    shell_thread = get_ident()
+
+    def remote_operation(*args, **kwargs):
+        assert get_ident() != shell_thread
+        anyio.from_thread.run_sync(entered.set)
+        assert release.wait(timeout=5)
+        return "Pushed main -> main"
+
+    monkeypatch.setattr(git, operation, remote_operation)
+
+    async def run_in_shell():
+        try:
+            status, events = await run(shell, f"git {command}")
+            assert status == 0, events
+        finally:
+            finished.set()
+
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(run_in_shell)
+        try:
+            with anyio.fail_after(5):
+                await entered.wait()
+            assert not finished.is_set()
+            status, events = await run(Session(), "echo responsive")
+            assert status == 0
+            assert any(event.value == "responsive" for event in events)
+        finally:
+            release.set()
+
+
+async def test_git_fetch_downloads_refs_without_touching_worktree(
+    tmp_path, monkeypatch
+):
+    from dulwich.refs import Ref
+    from dulwich.repo import Repo
+
+    for variable in ("GIT_AUTHOR", "GIT_COMMITTER"):
+        monkeypatch.setenv(f"{variable}_NAME", "AnyShell Test")
+        monkeypatch.setenv(f"{variable}_EMAIL", "test@example.org")
+
+    (tmp_path / "source").mkdir()
+    (tmp_path / "work").mkdir()
+    shell = Session(LocalFileSystem(tmp_path))
+    status, events = await run(
+        shell,
+        "cd source; git init; echo remote > remote.txt; git add remote.txt; "
+        "git commit -m initial; git branch work; git branch extra; "
+        "cd ../work; git init; echo local > local.txt; "
+        "git remote add origin ../missing; git remote set-url --push origin ../missing; "
+        "git remote set-url origin ../source; git fetch origin work",
+    )
+    assert status == 0, events
+    with Repo(tmp_path / "work") as local, Repo(tmp_path / "source") as remote:
+        commit = remote.head()
+        assert local.refs[Ref(b"refs/remotes/origin/work")] == commit
+        assert Ref(b"refs/remotes/origin/extra") not in local.refs
+        assert (
+            (Path(local.controldir()) / "FETCH_HEAD")
+            .read_bytes()
+            .startswith(commit + b"\t\tbranch 'work' of origin")
+        )
+    assert (tmp_path / "work" / "local.txt").read_text() == "local\n"
+    assert not (tmp_path / "work" / "remote.txt").exists()
+
+    status, events = await run(shell, "git fetch")
+    assert status == 0, events
+    with Repo(tmp_path / "work") as local:
+        assert local.refs[Ref(b"refs/remotes/origin/extra")] == commit
+
+    status, events = await run(shell, "git fetch origin missing")
+    assert status == 1
+    assert any("no remote branch" in event.value for event in events)

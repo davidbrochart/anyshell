@@ -26,15 +26,21 @@ from .engine import (
     ShellError,
     _CommandStatus,
 )
-from .filesystem import FileHandle, format_filesystem_error
+from .filesystem import FileHandle, format_filesystem_error, replace_text
 from .git import GIT_COMMAND
 
 BUILTINS: list[Command] = [GIT_COMMAND]
 
 
-def builtin(name: str, description: str, *, standalone: bool = False):
+def builtin(
+    name: str,
+    description: str,
+    *,
+    standalone: bool = False,
+    help_flags: tuple[str, ...] = ("--help", "-h"),
+):
     def register(function):
-        BUILTINS.append(Command(name, description, function, standalone))
+        BUILTINS.append(Command(name, description, function, standalone, help_flags))
         return function
 
     return register
@@ -92,7 +98,11 @@ async def cd(directory: str = "/", *, ctx: Context):
     ctx.session.cwd = path
 
 
-@builtin("ls", "List files or directory entries as structured records.")
+@builtin(
+    "ls",
+    "List files or directory entries as structured records.",
+    help_flags=("--help",),
+)
 async def ls(
     directory: str = ".",
     *,
@@ -102,40 +112,72 @@ async def ls(
     all: Annotated[
         bool, Parameter(name=["--all", "-a"], help="Include hidden entries.")
     ] = False,
+    reverse: Annotated[
+        bool, Parameter(name=["--reverse", "-r"], help="Reverse the listing order.")
+    ] = False,
+    time: Annotated[
+        bool,
+        Parameter(
+            name=["--time", "-t"], help="Sort by modification time, newest first."
+        ),
+    ] = False,
+    human_readable: Annotated[
+        bool,
+        Parameter(
+            name=["--human-readable", "-h"],
+            help="Show human-readable sizes with --long.",
+        ),
+    ] = False,
     ctx: Context,
     stdout,
 ):
     from .presentation import file_listing
 
-    rows = []
-
-    async def output(row):
-        if stdout.is_terminal:
-            rows.append(row)
-            if len(rows) >= 128:
-                await stdout.send(file_listing(rows, long=long))
-                rows.clear()
-        else:
-            await stdout.send(row)
-
+    batch = []
     path = ctx.resolve(directory)
-    if not ctx.fs.is_dir(path):
+    if ctx.fs.is_dir(path):
+        rows = [
+            row
+            for row in ctx.fs.listdir(path)
+            if all or not row["name"].startswith(".")
+        ]
+        if long or time:
+            rows = [
+                {**row, **ctx.fs.stat(posixpath.join(path, row["name"]))}
+                for row in rows
+            ]
+        if time:
+            rows.sort(key=lambda row: row["modified"] or 0, reverse=True)
+        if reverse:
+            rows.reverse()
+        if time and not long:
+            rows = [
+                {
+                    key: value
+                    for key, value in row.items()
+                    if key not in {"size", "modified"}
+                }
+                for row in rows
+            ]
+    else:
         metadata = ctx.fs.stat(path)  # Also validates existence for a plain listing.
         row = {"name": posixpath.basename(path), "type": "file"}
         if long:
             row.update(metadata)
-        await output(row)
-        if rows:
-            await stdout.send(file_listing(rows, long=long))
-        return
-    for row in ctx.fs.listdir(path):
-        if not all and row["name"].startswith("."):
-            continue
-        if long:
-            row = {**row, **ctx.fs.stat(ctx.resolve(directory + "/" + row["name"]))}
-        await output(row)
-    if rows:
-        await stdout.send(file_listing(rows, long=long))
+        rows = [row]
+
+    for row in rows:
+        if stdout.is_terminal:
+            batch.append(row)
+            if len(batch) >= 128:
+                await stdout.send(
+                    file_listing(batch, long=long, human_readable=human_readable)
+                )
+                batch.clear()
+        else:
+            await stdout.send(row)
+    if batch:
+        await stdout.send(file_listing(batch, long=long, human_readable=human_readable))
 
 
 @builtin("find", "Walk directory trees and filter entries by name or type.")
@@ -596,9 +638,21 @@ async def _page(files: tuple[str, ...], ctx: Context, stdin, *, searchable: bool
                 raise ShellError("an interactive frontend is required to page text")
 
 
-@builtin("edit", "Open a text file in the interactive editor.", standalone=True)
-async def edit(path: str, *, ctx: Context):
-    request = EditRequest(ctx.resolve(path))
+@builtin("edit", "Open a text file or replace exact text.", standalone=True)
+async def edit(
+    path: str,
+    *,
+    replace: Annotated[
+        list[tuple[str, str]] | None,
+        Parameter(help="Replace one exact match. Repeat for multiple replacements."),
+    ] = None,
+    ctx: Context,
+):
+    path = ctx.resolve(path)
+    if replace is not None:
+        replace_text(ctx.fs, path, replace)
+        return
+    request = EditRequest(path)
     await ctx.emit(Event("edit", request))
     if not request.handled:
         raise ShellError("an interactive frontend is required to edit files")

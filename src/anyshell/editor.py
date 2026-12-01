@@ -1,4 +1,4 @@
-"""Interactive file editor for the optional Anytext frontend."""
+"""Interactive file editor for the Anytext frontend."""
 
 import anyio
 from anytext import events, on

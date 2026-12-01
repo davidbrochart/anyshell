@@ -7,7 +7,7 @@ from .commands import render
 LONG_FILE_HEADERS = ("Type", "Bytes", "Modified (UTC)", "Name")
 
 
-def file_listing(rows, *, long=False):
+def file_listing(rows, *, long=False, human_readable=False):
     """Build ls's terminal presentation without changing its pipeline records."""
     from rich.columns import Columns
     from rich.table import Table
@@ -22,11 +22,27 @@ def file_listing(rows, *, long=False):
         return Columns([name(row) for row in rows], padding=(0, 2))
     table = Table(box=None, padding=(0, 2))
     for header in LONG_FILE_HEADERS:
-        table.add_column(header, justify="right" if header == "Bytes" else "left")
+        if header == "Bytes":
+            table.add_column("Size" if human_readable else header, justify="right")
+        else:
+            table.add_column(header)
     for row in rows:
         kind, size, modified, _ = long_file_cells(row)
+        if human_readable and row["size"] is not None:
+            size = _human_size(row["size"])
         table.add_row(kind, size, modified, name(row))
     return table
+
+
+def _human_size(size: int) -> str:
+    if size < 1024:
+        return str(size)
+    scaled = float(size)
+    for unit in "KMGTPE":
+        scaled /= 1024
+        if scaled < 1024:
+            break
+    return f"{scaled:.1f}{unit}" if scaled < 10 else f"{scaled:.0f}{unit}"
 
 
 def is_file_record(value) -> bool:

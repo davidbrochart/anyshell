@@ -103,12 +103,8 @@ def main() -> None:
         except KeyboardInterrupt:
             status = 130
         raise SystemExit(status)
-    try:
-        from .frontend import ShellApp
-    except ModuleNotFoundError as error:
-        if error.name != "anytext":
-            raise
-        parser.error("Install the frontend with: pip install 'anyshell[anytext]'")
+    from .frontend import ShellApp
+
     ShellApp(session, prompt_position=args.prompt_position).run(backend=args.backend)
 
 

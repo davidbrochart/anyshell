@@ -20,7 +20,7 @@ from rich.protocol import is_renderable
 from rich.text import Text
 
 from .editor import FileEditor
-from .engine import Event, Session, is_complete
+from .engine import Event, Session, ShellError, is_complete
 from .log import SelectableLog
 from .pager import Pager
 from .presentation import format_value
@@ -53,6 +53,7 @@ class CommandInput(TextArea):
         Binding("ctrl+d", "end_of_input", show=False),
         Binding("ctrl+z", "suspend_command", show=False),
         Binding("ctrl+r", "search_history", show=False),
+        Binding("ctrl+l", "clear_screen", show=False),
     ]
 
     @property
@@ -184,6 +185,9 @@ class CommandInput(TextArea):
 
     def action_search_history(self) -> None:
         self.shell.search_history()
+
+    async def action_clear_screen(self) -> None:
+        await self.shell.receive(Event("clear"))
 
     def action_dismiss_completion(self) -> None:
         self.shell.dismiss_completion()
@@ -421,6 +425,8 @@ class Shell(Vertical, can_focus=True):
         self.output: deque[Event] = deque(maxlen=5000)
         self._busy = False
         self._restore_prompt_focus = False
+        self._active_view = None
+        self._pending_view = None
         self._completions: list[str] = []
         self._completion_source: str | None = None
         self.history_search_open = False
@@ -599,27 +605,36 @@ class Shell(Vertical, can_focus=True):
                 source, self.receive, output_width=width, is_terminal=True
             )
         finally:
-            restore_focus = self.has_focus_within or (
-                self._restore_prompt_focus and self.app.focused is None
-            )
-            self._restore_prompt_focus = False
+            request, self._pending_view = self._pending_view, None
             self._busy = False
-            if (
-                self.session.exit_status is None
-                and self.is_attached
-                and not self._pruning
-            ):
-                self._history_index = len(self.session.history)
-                self._draft = ""
-                self.query_one("#prompt", Static).update(f"{self.session.cwd} ❯")
-                self.query_one(RunningCursor).display = False
-                self.query_one("#command-line").display = True
-                self.query_one(CommandInput).read_only = False
-                if restore_focus:
-                    self.query_one(CommandInput).focus(scroll_visible=False)
-                self._request_prompt_scroll()
+            self._restore_prompt()
+        if request is not None and self.session.exit_status is None:
+            try:
+                async with request.open(self.app) as view:
+                    await self._show_view(view)
+            except Exception as error:
+                self.session.last_status = 1
+                await self.receive(Event("error", str(error)))
+            finally:
+                self._restore_prompt()
         if self.session.exit_status is not None:
             self.post_message(self.Exited(self, self.session.exit_status))
+
+    def _restore_prompt(self) -> None:
+        restore_focus = self.has_focus_within or (
+            self._restore_prompt_focus and self.app.focused is None
+        )
+        self._restore_prompt_focus = False
+        if self.session.exit_status is None and self.is_attached and not self._pruning:
+            self._history_index = len(self.session.history)
+            self._draft = ""
+            self.query_one("#prompt", Static).update(f"{self.session.cwd} ❯")
+            self.query_one(RunningCursor).display = False
+            self.query_one("#command-line").display = True
+            self.query_one(CommandInput).read_only = False
+            if restore_focus:
+                self.query_one(CommandInput).focus(scroll_visible=False)
+            self._request_prompt_scroll()
 
     async def _show_view(self, view) -> None:
         terminal = self.query_one("#shell-terminal")
@@ -627,6 +642,7 @@ class Shell(Vertical, can_focus=True):
         self.dismiss_completion()
         terminal.display = False
         terminal.disabled = True
+        self._active_view = view
         try:
             await self.mount(view)
             if isinstance(view, Pager):
@@ -648,6 +664,7 @@ class Shell(Vertical, can_focus=True):
                 self.app.set_focus(None)
             with anyio.CancelScope(shield=True):
                 await view.remove()
+            self._active_view = None
             terminal.disabled = False
             terminal.display = True
             if restore_focus:
@@ -659,6 +676,12 @@ class Shell(Vertical, can_focus=True):
     async def receive(self, event: Event) -> None:
         self.output.append(event)
         if not self.is_attached or self._pruning:
+            return
+        if event.kind == "view" and event.value.after_command:
+            if self._pending_view is not None:
+                raise ShellError("a view is already waiting to open")
+            self._pending_view = event.value
+            event.value.handled = True
             return
         transcript = self.query_one(RichLog)
         if event.kind in {"edit", "page", "view"}:

@@ -23,6 +23,35 @@ def filesystem(request, tmp_path):
     )
 
 
+async def test_edit_replace_validates_all_matches_before_writing(filesystem):
+    session = Session(filesystem)
+    original = "\ufefffirst line\r\nsecond line\r\nrepeat repeat\r\n"
+    filesystem.write_text("/example.txt", original)
+    events = []
+
+    async def emit(event):
+        events.append(event)
+
+    for search in ("missing", "repeat", "line", "first"):
+        command = (
+            f'edit example.txt --replace "first line" ready --replace {search} done'
+        )
+        result = await session.execute(command, emit)
+        assert result.status == 1
+        assert filesystem.read_text("/example.txt") == original
+
+    result = await session.execute(
+        'edit example.txt --replace "first line" ready --replace "second line" done',
+        emit,
+    )
+    assert result.status == 0
+    assert (
+        filesystem.read_text("/example.txt")
+        == "\ufeffready\r\ndone\r\nrepeat repeat\r\n"
+    )
+    assert not any(event.kind == "edit" for event in events)
+
+
 async def start_editor(app, pilot, command):
     editor = app.query_one(CommandInput)
     editor.value = command

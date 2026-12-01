@@ -1,6 +1,10 @@
 version = 1
 revision = 5
 requires-python = ">=3.11"
+resolution-markers = [
+    "python_full_version >= '3.12' and sys_platform != 'emscripten'",
+    "python_full_version < '3.12' or sys_platform == 'emscripten'",
+]
 
 [[package]]
 name = "anyio"
@@ -21,21 +25,18 @@ version = "0.6.0"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },
+    { name = "anytext" },
     { name = "cyclopts" },
     { name = "dulwich" },
 ]
 
 [package.optional-dependencies]
-anytext = [
-    { name = "anytext" },
-]
 trio = [
     { name = "trio" },
 ]
 
 [package.dev-dependencies]
 dev = [
-    { name = "anytext" },
     { name = "pytest" },
     { name = "ruff" },
     { name = "trio" },
@@ -45,16 +46,15 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "anyio", specifier = ">=4.11,<5" },
-    { name = "anytext", marker = "extra == 'anytext'", specifier = ">=9.2.1,<10" },
+    { name = "anytext", specifier = ">=9.4.0,<10" },
     { name = "cyclopts", specifier = ">=5.4,<6" },
     { name = "dulwich", specifier = ">=1.2.21,<2" },
     { name = "trio", marker = "extra == 'trio'", specifier = ">=0.31" },
 ]
-provides-extras = ["anytext", "trio"]
+provides-extras = ["trio"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "anytext", specifier = ">=9.2.1,<10" },
     { name = "pytest", specifier = ">=8" },
     { name = "ruff", specifier = "==0.17.4" },
     { name = "trio", specifier = ">=0.31" },
@@ -63,7 +63,7 @@ dev = [
 
 [[package]]
 name = "anytext"
-version = "9.2.1"
+version = "9.4.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -75,9 +75,9 @@ dependencies = [
     { name = "sniffio" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/aa/60/4765d8da4fd05f712b44ffea7308bd9aedebd5ad69951b923098ba5926b5/anytext-9.2.1.tar.gz", hash = "sha256:82bdd0814f6f56cc13e87e3f611d7b36bffe32b1a9c63226d483e12f57a976f9", size = 1045130, upload-time = "2026-11-16T12:56:10.566Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/1f/02/b5fb137ff35754d26720e200538e34c06b440798967fe808e437742d5635/anytext-9.4.1.tar.gz", hash = "sha256:e3e719e3bb8d80b51a4e8ea2a19ae167781df0664dd75172d99473d63fd1e77c", size = 1047190, upload-time = "2026-12-01T08:24:08.939Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/25/a6/cf02d519659a580ccaba7c7e7363fe34d3c2b0201bb7090d4d65eec5c3e6/anytext-9.2.1-py3-none-any.whl", hash = "sha256:84c448ebb55656b82f1a044098eb841efbc96fd071ecf01fcd2c65b2a11ec82d", size = 754695, upload-time = "2026-11-16T12:56:08.728Z" },
+    { url = "https://files.pythonhosted.org/packages/c6/87/aa14eec5d5e2a47d66f11784283ddd409dbd15f84b07c2dc5572dbba7026/anytext-9.4.1-py3-none-any.whl", hash = "sha256:558fdc0cc7ee0a44c9a7f0ce9e43d4fe8cd72d3cd26737197c54da9bfa1b12e8", size = 755167, upload-time = "2026-12-01T08:24:07.54Z" },
 ]
 
 [[package]]

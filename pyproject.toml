@@ -1,7 +1,7 @@
 [project]
 name = "anyshell"
 version = "0.6.0"
-description = "An async Python command shell with an optional Anytext frontend"
+description = "An async Python command shell with an Anytext frontend"
 requires-python = ">=3.11"
 readme = "README.md"
 license = "MIT"
@@ -9,19 +9,19 @@ license-files = ["LICENSE"]
 authors = [{name = "David Brochart", email = "david.brochart@gmail.com"}]
 dependencies = [
     "anyio>=4.11,<5",
+    "anytext>=9.4.0,<10",
     "cyclopts>=5.4,<6",
     "dulwich>=1.2.21,<2",
 ]
 
 [project.optional-dependencies]
-anytext = ["anytext>=9.2.1,<10"]
 trio = ["trio>=0.31"]
 
 [project.scripts]
 anyshell = "anyshell.__main__:main"
 
 [dependency-groups]
-dev = ["pytest>=8", "ruff==0.17.4", "trio>=0.31", "anytext>=9.2.1,<10", "uv_build>=0.13.5,<0.14"]
+dev = ["pytest>=8", "ruff==0.17.4", "trio>=0.31", "uv_build>=0.13.5,<0.14"]
 
 [build-system]
 requires = ["uv_build>=0.13.5,<0.14"]
