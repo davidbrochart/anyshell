@@ -234,11 +234,17 @@ async def test_closing_outer_pane_promotes_live_nested_split():
         workspace = app.query_one(ShellWorkspace)
         first = workspace.active
         await pilot.press("alt+v")
+        await wait_until(
+            lambda: len(workspace.panes) == 2 and workspace.active is workspace.panes[1]
+        )
         second = workspace.active
         second.query_one(CommandInput).value = "sleep 30 &"
         await pilot.press("enter")
         await wait_until(lambda: bool(second.session.jobs))
         await pilot.press("alt+h")
+        await wait_until(
+            lambda: len(workspace.panes) == 3 and workspace.active is workspace.panes[2]
+        )
         third = workspace.active
         third.query_one(CommandInput).value = "sleep 30 &"
         await pilot.press("enter")
@@ -247,7 +253,13 @@ async def test_closing_outer_pane_promotes_live_nested_split():
         await pilot.press("alt+left")
         assert workspace.active is first
         await pilot.press("alt+w")
-        await pilot.pause()
+        await wait_until(
+            lambda: (
+                workspace.panes == [second, third]
+                and workspace.query_one(SplitPane).parent is workspace
+                and second.query_one(CommandInput).has_focus
+            )
+        )
         assert workspace.panes == [second, third]
         assert workspace.query_one(SplitPane).parent is workspace
         assert second._task is second_task and third._task is third_task
