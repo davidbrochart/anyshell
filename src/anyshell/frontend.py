@@ -13,6 +13,7 @@ from anytext.app import App, ComposeResult
 from anytext.binding import Binding
 from anytext.containers import Horizontal, HorizontalScroll, Vertical, VerticalScroll
 from anytext.message import Message
+from anytext.widget import Widget
 from anytext.widgets import Footer, OptionList, RichLog, Static, TextArea
 from anytext.widgets._footer import FooterKey
 from rich.cells import cell_len
@@ -269,6 +270,17 @@ class ShellScroll(VerticalScroll, can_focus=False):
 
     _follow_prompt = True
 
+    def show_tail(self, rows: int, height: int) -> None:
+        """Position the next layout using its height, before geometry updates."""
+        self.anchor(False)
+        offset = max(0, rows - height)
+        moved = offset != self.scroll_y
+        self.set_reactive(Widget.scroll_y, offset)
+        self.set_reactive(Widget.scroll_target_y, offset)
+        self.vertical_scrollbar.position = offset
+        if moved:
+            self.refresh(layout=True)
+
     def watch_scroll_y(self, old_value: float, new_value: float) -> None:
         super().watch_scroll_y(old_value, new_value)
         if self.is_mounted:
@@ -276,6 +288,8 @@ class ShellScroll(VerticalScroll, can_focus=False):
             if new_value < old_value:
                 self._follow_prompt = False
                 shell._cancel_prompt_scroll()
+            elif self.is_vertical_scroll_end:
+                self._follow_prompt = True
             self.call_after_refresh(shell._position_prompt_cursor)
 
     def on_resize(self) -> None:
@@ -285,9 +299,8 @@ class ShellScroll(VerticalScroll, can_focus=False):
 
 
 class Transcript(SelectableLog, can_focus=False):
-    def __init__(self, *, inline_prompt: bool, **kwargs) -> None:
+    def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
-        self.inline_prompt = inline_prompt
         self._last_output_width = 0
 
     def write(
@@ -305,27 +318,24 @@ class Transcript(SelectableLog, can_focus=False):
         elif width is None and self._last_output_width > 0:
             # Pager/editor teardown can emit before the restored pane is laid out.
             width = self._last_output_width
-        follow = (
-            self.inline_prompt
-            and self.parent is not None
-            and self.parent.is_vertical_scroll_end
-        )
+        follow = self.parent is not None and self.parent.is_vertical_scroll_end
         result = super().write(
             content,
             width,
             expand,
             shrink,
-            False if self.inline_prompt else scroll_end,
+            False,
             animate,
         )
-        if self.inline_prompt:
-            self.styles.height = len(self.lines)
-            if follow and self.is_mounted:
-                self.query_ancestor(Shell)._request_prompt_scroll()
+        self.styles.height = len(self.lines)
+        if follow and self.is_mounted:
+            self.query_ancestor(Shell)._request_prompt_scroll()
         return result
 
     def on_mouse_up(self) -> None:
         shell = self.query_ancestor(Shell)
+        if shell._active_view is not None:
+            return
         target = shell.query_one(
             RunningCursor
             if shell._busy and shell.prompt_position == "inline"
@@ -335,8 +345,7 @@ class Transcript(SelectableLog, can_focus=False):
 
     def clear(self):
         result = super().clear()
-        if self.inline_prompt:
-            self.styles.height = 0
+        self.styles.height = 0
         return result
 
 
@@ -371,7 +380,6 @@ class Shell(Vertical, can_focus=True):
     Shell { height: 1fr; border: round $primary; }
     Shell #shell-terminal { height: 1fr; }
     Shell RichLog { height: 1fr; padding: 0 1; }
-    Shell.bottom-prompt Transcript { scrollbar-gutter: stable; }
     Shell #running-cursor, Shell #running-cursor:focus {
         display: none; height: 1; min-height: 1;
         border: none; padding: 0 1; margin: 0; background: $surface;
@@ -391,7 +399,9 @@ class Shell(Vertical, can_focus=True):
         background: $foreground 70%;
     }
     Shell #shell-scroll { height: 1fr; background: $surface; scrollbar-gutter: stable; }
-    Shell.inline-prompt RichLog { height: 0; min-height: 0; overflow: hidden hidden; }
+    Shell Transcript { height: 0; min-height: 0; overflow: hidden hidden; }
+    Shell.bottom-prompt ShellScroll > Transcript { min-height: 100%; }
+    Shell.bottom-prompt ShellScroll.-live-terminal > Transcript { min-height: 0; }
     Shell PagerLog, Shell.inline-prompt PagerLog {
         height: 1fr; min-height: 0; padding: 0 1; overflow: auto auto;
     }
@@ -444,15 +454,7 @@ class Shell(Vertical, can_focus=True):
     def prompt_position(self) -> Literal["inline", "bottom"]:
         return self._prompt_position
 
-    def _compose_terminal(self) -> ComposeResult:
-        yield Transcript(
-            id="transcript",
-            wrap=True,
-            markup=False,
-            max_lines=5000,
-            min_width=1,
-            inline_prompt=self.prompt_position == "inline",
-        )
+    def _compose_prompt(self) -> ComposeResult:
         with Horizontal(id="command-line"):
             yield Static(f"{self.session.cwd} ❯", id="prompt")
             yield CommandInput()
@@ -460,11 +462,18 @@ class Shell(Vertical, can_focus=True):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="shell-terminal"):
-            if self.prompt_position == "inline":
-                with ShellScroll(id="shell-scroll"):
-                    yield from self._compose_terminal()
-            else:
-                yield from self._compose_terminal()
+            with ShellScroll(id="shell-scroll"):
+                yield Transcript(
+                    id="transcript",
+                    wrap=True,
+                    markup=False,
+                    max_lines=5000,
+                    min_width=1,
+                )
+                if self.prompt_position == "inline":
+                    yield from self._compose_prompt()
+            if self.prompt_position == "bottom":
+                yield from self._compose_prompt()
             yield CompletionPopup()
 
     def _cancel_prompt_scroll(self) -> None:
@@ -474,8 +483,7 @@ class Shell(Vertical, can_focus=True):
     def _request_prompt_scroll(self) -> None:
         if not self.is_attached or self._pruning:
             return
-        if self.prompt_position == "inline":
-            self.query_one(ShellScroll)._follow_prompt = True
+        self.query_one(ShellScroll)._follow_prompt = True
         if not self._prompt_scroll_pending:
             self._prompt_scroll_pending = True
             self.call_after_refresh(self._show_prompt, self._prompt_scroll_generation)
@@ -488,10 +496,7 @@ class Shell(Vertical, can_focus=True):
         self._prompt_scroll_pending = False
         if self.is_mounted:
             if self._busy:
-                if self.prompt_position == "inline":
-                    self.query_one(ShellScroll).scroll_end(
-                        animate=False, immediate=True
-                    )
+                self.query_one(ShellScroll).scroll_end(animate=False, immediate=True)
                 self.query_one(RunningCursor).position_cursor()
             else:
                 if self.prompt_position == "inline":
@@ -507,6 +512,12 @@ class Shell(Vertical, can_focus=True):
                         on_complete=self._position_prompt_cursor,
                     )
                 else:
+                    viewport = self.query_one(ShellScroll)
+                    viewport.anchor(
+                        len(self.query_one(Transcript).lines)
+                        > viewport.scrollable_content_region.height
+                    )
+                    viewport.scroll_end(animate=False, force=True, immediate=True)
                     self.query_one(CommandInput).scroll_visible(
                         animate=False, immediate=True
                     )
@@ -636,15 +647,22 @@ class Shell(Vertical, can_focus=True):
                 self.query_one(CommandInput).focus(scroll_visible=False)
             self._request_prompt_scroll()
 
-    async def _show_view(self, view) -> None:
+    async def _show_view(self, view, *, take_output=None, inline=False) -> None:
         terminal = self.query_one("#shell-terminal")
         owned_focus = self.has_focus_within
         self.dismiss_completion()
-        terminal.display = False
-        terminal.disabled = True
-        self._active_view = view
         try:
-            await self.mount(view)
+            with self.app.batch_update():
+                if not inline:
+                    terminal.display = False
+                    terminal.disabled = True
+                self._active_view = view
+                await (self.query_one(ShellScroll) if inline else self).mount(view)
+                if (first_frame := getattr(view, "first_frame", None)) is not None:
+                    # Keep the previous frame during a quick startup. A silent
+                    # process still gets a visible, interactive pane promptly.
+                    with anyio.move_on_after(0.1):
+                        await first_frame.wait()
             if isinstance(view, Pager):
                 async with anyio.create_task_group() as group:
                     group.start_soon(view.load)
@@ -662,16 +680,31 @@ class Shell(Vertical, can_focus=True):
                 # Removing a focused view can otherwise move focus to an
                 # unrelated widget while the prompt is still hidden.
                 self.app.set_focus(None)
-            with anyio.CancelScope(shield=True):
+            with anyio.CancelScope(shield=True), self.app.batch_update():
                 await view.remove()
-            self._active_view = None
-            terminal.disabled = False
-            terminal.display = True
-            if restore_focus:
-                self._restore_prompt_focus = True
-                if not self._busy and self.is_attached and not self._pruning:
-                    self.query_one(CommandInput).focus(scroll_visible=False)
-            self._request_prompt_scroll()
+                self._active_view = None
+                terminal.disabled = False
+                terminal.display = True
+                if take_output is not None and self.is_attached and not self._pruning:
+                    for line in take_output():
+                        await self.receive(Event("output", line))
+                    transcript = self.query_one(Transcript)
+                    viewport = self.query_one(ShellScroll)
+                    prompt_rows = self.query_one("#command-line").styles.height.value
+                    if self.prompt_position == "inline":
+                        viewport.show_tail(
+                            len(transcript.lines) + 1, self.content_size.height
+                        )
+                    else:
+                        viewport.show_tail(
+                            len(transcript.lines),
+                            self.content_size.height - int(prompt_rows),
+                        )
+                if restore_focus:
+                    self._restore_prompt_focus = True
+                    if not self._busy and self.is_attached and not self._pruning:
+                        self.query_one(CommandInput).focus(scroll_visible=False)
+                self._request_prompt_scroll()
 
     async def receive(self, event: Event) -> None:
         self.output.append(event)
@@ -686,14 +719,21 @@ class Shell(Vertical, can_focus=True):
         transcript = self.query_one(RichLog)
         if event.kind in {"edit", "page", "view"}:
             event.value.handled = True
+            take_output = None
+            inline = False
             async with AsyncExitStack() as stack:
                 if event.kind == "view":
                     view = await stack.enter_async_context(event.value.open(self.app))
+                    take_output = event.value.take_output
+                    inline = event.value.inline
                 elif event.kind == "edit":
                     view = FileEditor(self.session.filesystem, event.value.path)
                 else:
-                    view = Pager(event.value)
-                await self._show_view(view)
+                    request = event.value
+                    view = request.view_factory() if request.view_factory else None
+                    if view is None:
+                        view = Pager(request)
+                await self._show_view(view, take_output=take_output, inline=inline)
         elif event.kind == "clear":
             transcript.clear()
             self.output.clear()

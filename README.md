@@ -20,6 +20,23 @@ The session never changes Python's process working directory. Paths use `/` on
 all platforms. Local symlinks must resolve inside the workspace; this is a path
 boundary, not a sandbox for arbitrary Python commands or untrusted code.
 
+### External commands
+
+The desktop CLI looks for executables on the host's `PATH` after checking
+built-ins and plugins. Prefix a command with `!` to select an external
+executable explicitly. For example, `!ls -la | count` pipes the host's
+`ls` output into AnyShell's built-in `count`. Child processes start in the
+pane's working directory and have the host user's filesystem access.
+
+On Linux and macOS, run `uv run --extra terminal anyshell` to enable embedded
+terminals. Standalone foreground commands such as `nvim README.md` get a
+pseudoterminal in the current pane. Pipelines, redirections, background jobs,
+and headless commands use line-oriented streams.
+
+Embedded native sessions can opt in to external commands with
+`Session(LocalFileSystem(root), allow_external=True)`. The browser build has
+no subprocess support.
+
 ### Git
 
 Git commands are available in local sessions and in the Pyodide browser demo.
@@ -35,6 +52,12 @@ directory and stops at the workspace root. Commands such as `git status`
 and `git ls-files` emit text that can feed pipelines and redirections.
 The browser demo stores repositories on Pyodide's virtual filesystem and
 commits skip shell hooks there.
+
+Interactive `git diff` opens a file picker with search, match navigation,
+and unified or side-by-side views.
+Use **Wrap lines** and **Show markers** to adjust the display. Files without a
+renderable text patch show their raw patch. Pipelines and redirects still get
+plain patch text.
 
 Use `git remote -v` to see fetch and push URLs, `git remote add NAME URL` to
 configure a remote, and `git remote set-url NAME URL` to update it.
@@ -669,7 +692,7 @@ and the demo runs with threads disabled. Internet access is needed on first load
 
 ## Development
 
-The UI uses Anytext 9.4.0 or newer from PyPI; no sibling checkout is required:
+The UI uses Anytext 9.5.0 or newer from PyPI.
 
 ```sh
 uv sync --all-extras

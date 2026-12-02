@@ -190,6 +190,14 @@ async def test_clicking_empty_pane_focuses_its_prompt(prompt_position):
         assert workspace.active is first
         assert first.query_one(CommandInput).has_focus
 
+        app.screen.set_focus(None)
+        await pilot.pause()
+        assert workspace.active is first
+        await pilot.click(
+            first, offset=(first.region.width // 2, first.region.height // 2)
+        )
+        assert first.query_one(CommandInput).has_focus
+
 
 @pytest.mark.parametrize("shortcut", ["alt+v", "alt+h"])
 async def test_divider_drag_keeps_real_shells_inside_panes(shortcut):

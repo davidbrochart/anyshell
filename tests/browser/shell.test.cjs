@@ -195,10 +195,10 @@ test(`Python commands, pipelines and cancellation work with a ${promptPosition} 
     await page.keyboard.type('git diff');
     await page.keyboard.press('Enter');
     await page.waitForFunction(() => window.anyshellDemo.pyodide.runPython(
-      "bool(browser_app.query('Pager')) and browser_app.query_one('Pager').loaded and browser_app.query_one('Pager').has_focus"));
-    assert.equal(await python("any(segment.text == '+goodbye' and segment.style.color.name == 'green' for line in browser_app.query_one('PagerLog').lines for segment in line)"), true);
-    assert.equal(await python("any(segment.text == '-hello' and segment.style.color.name == 'red' for line in browser_app.query_one('PagerLog').lines for segment in line)"), true);
-    await page.keyboard.press('q');
+      "bool(browser_app.query('DiffView')) and browser_app.query_one('GitDiffView').has_focus_within"));
+    assert.equal(await python("browser_app.query_one('DiffView').search('goodbye')"), 1);
+    assert.equal(await python("browser_app.query_one('DiffView').search('hello')"), 1);
+    await page.keyboard.press('Escape');
     await command('cd /; rm -r browser-repo');
     await command('directory = "notes"');
     await command('data = cat {f"{directory}/fruits.txt"} | grep ^a');
@@ -476,7 +476,7 @@ test(`Python commands, pipelines and cancellation work with a ${promptPosition} 
           error: document.querySelector('#error')?.textContent,
         })));
         console.error(await page.evaluate(() => window.anyshellDemo?.pyodide.runPython(
-          "repr((session.history, session.running, session.last_status, [(type(node).__name__) for node in browser_app.query('Shell, FileEditor, Pager')])) if 'session' in globals() else 'Python shell has not initialized'")));
+          "repr((session.history, session.running, session.last_status, [(type(node).__name__) for node in browser_app.query('Shell, FileEditor, Pager, GitDiffView')])) if 'session' in globals() else 'Python shell has not initialized'")));
       } catch (diagnosticError) { console.error(String(diagnosticError)); }
       try {
         await page.screenshot({path: path.join(root, '.cache/browser-failure.png')});
