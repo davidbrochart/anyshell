@@ -118,9 +118,9 @@ class ShellWorkspace(Widget):
 
     def on_mouse_down(self, event: events.MouseDown):
         for pane in self.panes:
-            if pane is not self.active and pane.region.contains(
-                event.screen_x, event.screen_y
-            ):
+            if (
+                pane is not self.active or not pane.has_focus_within
+            ) and pane.region.contains(event.screen_x, event.screen_y):
                 self.active = pane
                 self._focus_active()
                 break
@@ -150,7 +150,9 @@ class ShellWorkspace(Widget):
     async def split_active(self, orientation: Literal["horizontal", "vertical"]):
         self._sync_tree()
         original = self.active
-        session = Session(original.session.filesystem)
+        session = Session(
+            original.session.filesystem, allow_external=original.session.allow_external
+        )
         session.cwd = original.session.cwd
         session.commands = original.session.commands.copy()
         new = Shell(session, prompt_position=self.prompt_position, focus_on_mount=False)

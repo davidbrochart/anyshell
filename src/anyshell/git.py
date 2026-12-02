@@ -115,8 +115,14 @@ def _upstream_status(repo, branch, head):
     return f"Your branch is {direction} '{display}' by {count} commit{'s' if count != 1 else ''}."
 
 
-def _status_lines(repo):
+def _status_lines(repo, *, color=False):
     from dulwich import porcelain
+
+    def working_tree_entry(entry):
+        line = f"\t{entry}"
+        if color:
+            return Text.assemble("\t", (entry, "#d47777"))
+        return line
 
     result = porcelain.status(repo)
     branch = _current_branch(repo)
@@ -158,7 +164,7 @@ def _status_lines(repo):
                 if os.path.lexists(os.path.join(repo.path, path))
                 else "deleted"
             )
-            lines.append(f"\t{label}:   {path}")
+            lines.append(working_tree_entry(f"{label}:   {path}"))
     if result.untracked:
         lines.extend(
             [
@@ -167,7 +173,10 @@ def _status_lines(repo):
                 '  (use "git add <file>..." to include in what will be committed)',
             ]
         )
-        lines.extend(f"\t{path}" for path in sorted(map(os.fsdecode, result.untracked)))
+        lines.extend(
+            working_tree_entry(path)
+            for path in sorted(map(os.fsdecode, result.untracked))
+        )
     if not staged:
         if result.unstaged:
             lines.extend(
@@ -195,7 +204,7 @@ def _status_lines(repo):
 @_app.command(name="status")
 async def status(*, ctx: GitContext, stdout: GitOutput):
     """Show the current branch, upstream and working tree changes."""
-    for line in _run(ctx, _status_lines):
+    for line in _run(ctx, _status_lines, color=stdout.is_terminal):
         await stdout.send(line)
 
 
@@ -212,7 +221,7 @@ async def commit(
     await stdout.send(oid.decode("ascii"))
 
 
-async def _page_output(ctx, stdout, title, output, *, styled=None):
+async def _page_output(ctx, stdout, title, output, *, styled=None, view_factory=None):
     job = ctx.session._control
     if output and stdout.is_terminal and (job is None or job.foreground):
 
@@ -221,7 +230,9 @@ async def _page_output(ctx, stdout, title, output, *, styled=None):
                 yield line
 
         async with aclosing(lines()) as stream:
-            request = PageRequest(title, stream, searchable=True)
+            request = PageRequest(
+                title, stream, searchable=True, view_factory=view_factory
+            )
             await ctx.emit(Event("page", request))
         if request.handled:
             return
@@ -278,6 +289,12 @@ def _diff_revisions(repo, revision, revision2, *, staged, outstream):
     )
 
 
+def _make_diff_view(patch):
+    from .diff_view import GitDiffView
+
+    return GitDiffView(patch)
+
+
 @_app.command(name="diff")
 async def diff(
     revision: str | None = None,
@@ -290,8 +307,16 @@ async def diff(
     """Compare the working tree, index, or two commit revisions."""
     output = BytesIO()
     _run(ctx, _diff_revisions, revision, revision2, staged=staged, outstream=output)
-    lines = output.getvalue().decode("utf-8", errors="replace").splitlines()
-    await _page_output(ctx, stdout, "git diff", lines, styled=_color_diff(lines))
+    patch = output.getvalue().decode("utf-8", errors="replace")
+    lines = patch.splitlines()
+    await _page_output(
+        ctx,
+        stdout,
+        "git diff",
+        lines,
+        styled=_color_diff(lines),
+        view_factory=partial(_make_diff_view, patch),
+    )
 
 
 @_app.command(name="ls-files")

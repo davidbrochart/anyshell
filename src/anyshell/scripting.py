@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import builtins
 import io
+import keyword
 import re
 import shlex
 import tokenize
@@ -429,7 +430,11 @@ class _InsertLoopCheckpoints(_AsyncScopeTransformer):
 
 
 def compile_script(
-    source: str, commands: Mapping, variables: Collection[str] = ()
+    source: str,
+    commands: Mapping,
+    variables: Collection[str] = (),
+    *,
+    external: Callable[[str], bool] | None = None,
 ) -> Script:
     """Lower shell statements and delegate Python syntax/indentation to Python."""
     prefix = "__anyshell_command_"
@@ -469,10 +474,26 @@ def compile_script(
         capture = (
             assignment is not None
             and not assignment[1].lstrip().startswith(("'", '"'))
-            and _command_name(assignment[1]) in commands
+            and (
+                assignment[1].lstrip().startswith("!")
+                or _command_name(assignment[1]) in commands
+            )
         )
-        head = _command_name(remaining)
-        command = head in commands and assignment is None
+        command = assignment is None and (remaining.startswith("!") or head in commands)
+        if (
+            not command
+            and external is not None
+            and assignment is None
+            and head is not None
+            and head not in variables
+            and not keyword.iskeyword(head)
+        ):
+            python_access = (
+                head.isidentifier()
+                and remaining.startswith(head)
+                and remaining[len(head) :].lstrip(" \t").startswith(("(", "["))
+            )
+            command = not python_access and external(head)
         if (
             assignment is None
             and head is not None

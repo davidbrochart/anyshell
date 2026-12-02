@@ -1,8 +1,10 @@
 import sys
 from pathlib import Path
+from shlex import quote
 
 import anyio
 import pytest
+from rich.text import Text
 
 from anyshell import Command, LocalFileSystem, MemoryFileSystem, Session, ShellError
 from anyshell.engine import parse_pipeline
@@ -16,6 +18,265 @@ async def execute(session, source):
 
     result = await session.execute(source, emit)
     return result, [e.value for e in events if e.kind == "output"], events
+
+
+async def test_external_commands_use_session_directory_and_pipeline(
+    tmp_path, monkeypatch
+):
+    session = Session(LocalFileSystem(tmp_path), allow_external=True)
+    (tmp_path / "sub").mkdir()
+    python = quote(sys.executable)
+    script = quote(
+        "import pathlib, sys; "
+        "print(pathlib.Path.cwd().name, sys.stdin.readline().strip()); "
+        "print(sys.argv[1]); print('diagnostic', file=sys.stderr); sys.exit(7)"
+    )
+    result, output, events = await execute(
+        session, f"cd sub; echo hello | !{python} -c {script} 'two words' > out"
+    )
+    assert result.status == 7
+    assert not output
+    assert (tmp_path / "sub" / "out").read_text().splitlines() == [
+        "sub hello",
+        "two words",
+    ]
+    assert [event.value for event in events if event.kind == "error"] == ["diagnostic"]
+
+    executable = Path(sys.executable)
+    monkeypatch.setenv("PATH", str(executable.parent))
+    result, output, _ = await execute(
+        session, f"{quote(executable.name)} -c {quote('print(123)')} | count"
+    )
+    assert result.status == 0
+    assert output == [1]
+    result, output, _ = await execute(session, f"{quote(executable.name)} --help")
+    assert result.status == 0
+    assert any("usage:" in line for line in output)
+
+    result, output, _ = await execute(session, f"{quote(executable.name)} | count")
+    assert result.status == 0
+    assert output == [0]
+
+    session.register(Command(executable.name, "Test command", lambda: "built-in"))
+    result, output, _ = await execute(session, quote(executable.name))
+    assert result.status == 0
+    assert output == ["built-in"]
+    result, output, _ = await execute(session, f"!{quote(executable.name)} --help")
+    assert result.status == 0
+    assert any("usage:" in line for line in output)
+
+    result, _, _ = await execute(session, "anyshell-missing-executable")
+    assert result.status == 127
+    disabled = Session(LocalFileSystem(tmp_path))
+    result, _, _ = await execute(disabled, f"{python} -c {quote('print(123)')}")
+    assert result.status == 1
+
+
+async def test_cancel_external_command(tmp_path):
+    session = Session(LocalFileSystem(tmp_path), allow_external=True)
+    ready = anyio.Event()
+    script = quote("import time; print('ready', flush=True); time.sleep(60)")
+
+    async def emit(event):
+        if event.kind == "output" and event.value == "ready":
+            ready.set()
+
+    async def run():
+        result = await session.execute(f"{quote(sys.executable)} -c {script}", emit)
+        assert result.cancelled and result.status == 130
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as group:
+            group.start_soon(run)
+            await ready.wait()
+            assert session.cancel()
+
+
+@pytest.mark.skipif(sys.platform not in {"linux", "darwin"}, reason="POSIX PTY")
+@pytest.mark.parametrize("prompt_position", ["inline", "bottom"])
+@pytest.mark.parametrize("output_count", [2, 50])
+async def test_standalone_external_command_uses_pane_terminal(
+    tmp_path, prompt_position, output_count
+):
+    pytest.importorskip("ghostty")
+    from anyshell.frontend import CommandInput, ShellApp, ShellScroll
+    from anyshell.terminal import TerminalPane
+
+    session = Session(LocalFileSystem(tmp_path), allow_external=True)
+    app = ShellApp(session, prompt_position=prompt_position)
+    script = quote(
+        "import os; "
+        "print('\\x1b[31mterminal:\\x1b[0m', all(os.isatty(fd) for fd in range(3)), flush=True); "
+        "value = input(); "
+        "print('\\x1b[?1049hfull screen', flush=True); input(); "
+        "print('size:', *os.get_terminal_size(), flush=True); input(); "
+        "print('\\x1b[?1049l' + '\\n'.join('output %d' % i for i in range("
+        f"{output_count}))); "
+        "print('received:', value, flush=True); input()"
+    )
+    async with app.run_test(size=(80, 20)) as pilot:
+        prompt = app.query_one(CommandInput)
+        viewport = app.query_one(ShellScroll)
+        scrollbar = viewport.vertical_scrollbar
+        if output_count == 50:
+            (tmp_path / "history.txt").write_text(
+                "oldest-history\n" + "older-history\n" * 50 + "prior-history\n"
+            )
+            prompt.value = "cat history.txt"
+        else:
+            prompt.value = "echo prior-history"
+        await pilot.press("enter")
+        with anyio.fail_after(10):
+            while not prompt.has_focus or prompt.shell._busy:
+                await anyio.sleep(0.01)
+        prompt.value = f"!{quote(sys.executable)} -c {script}"
+        await pilot.press("enter")
+        with anyio.fail_after(10):
+            while (
+                not app.query(TerminalPane)
+                or "terminal: True" not in app.query_one(TerminalPane).terminal.text()
+            ):
+                await anyio.sleep(0.01)
+            pane = app.query_one(TerminalPane)
+            frame = pane.render()
+            assert "terminal: True" in frame.plain
+            assert any(
+                frame.plain[span.start : span.end] == "terminal:"
+                for span in frame.spans
+            )
+            history = app.query_one("#shell-terminal")
+            assert history.display and history.region.height > 0
+            assert pane.parent is viewport
+            above_pane = app.screen._compositor.render_strips()[: pane.region.y]
+            assert any("prior-history" in strip.text for strip in above_pane)
+            assert all("oldest-history" not in strip.text for strip in above_pane)
+            await pilot.press("y", "enter")
+            while history.display or "full screen" not in pane.terminal.text():
+                await anyio.sleep(0.01)
+            await pilot.pause()
+            await pilot.press("enter")
+            expected_size = f"size: {pane.region.width} {pane.region.height}"
+            while expected_size not in pane.terminal.text():
+                await anyio.sleep(0.01)
+            await pilot.press("enter")
+            while "received: y" not in pane.terminal.text():
+                await anyio.sleep(0.01)
+            await pilot.pause()
+            if output_count == 50:
+                assert pane.terminal.size[1] == prompt.shell.content_size.height
+                assert history.display and pane.parent is viewport
+            else:
+                assert history.display
+            frame = [strip.text for strip in app.screen._compositor.render_strips()]
+            live_y, live_row = next(
+                (y, row) for y, row in enumerate(frame) if "received: y" in row
+            )
+            live_column = live_row.index("received: y")
+            if output_count == 50:
+                assert viewport.vertical_scrollbar is scrollbar
+                bottom = scrollbar.position
+                assert bottom > 0
+                thumb = (0, scrollbar.region.height - 1)
+                await pilot.mouse_down(scrollbar, offset=thumb)
+                await pilot.hover(scrollbar, offset=(0, 0))
+                await pilot.mouse_up(scrollbar, offset=(0, 0))
+                await pilot.pause()
+                assert scrollbar.position < bottom
+                top_frame = app.screen._compositor.render_strips()
+                assert any("oldest-history" in strip.text for strip in top_frame)
+                assert all("received: y" not in strip.text for strip in top_frame)
+                await pilot.press("space", "backspace")
+                assert viewport.is_vertical_scroll_end
+            await pilot.press("enter")
+            while not prompt.has_focus or prompt.shell._busy:
+                await anyio.sleep(0.01)
+            await pilot.pause()
+            final_frame = [
+                strip.text for strip in app.screen._compositor.render_strips()
+            ]
+            matches = [
+                (y, row) for y, row in enumerate(final_frame) if "received: y" in row
+            ]
+            assert matches, (viewport.scroll_y, viewport.max_scroll_y, final_frame)
+            final_y, final_row = matches[0]
+            assert final_row.index("received: y") == live_column
+            if output_count == 2:
+                assert final_y == live_y
+        shell = prompt.shell
+        output = [
+            event.value
+            for event in shell.output
+            if event.kind == "output" and isinstance(event.value, Text)
+        ]
+        assert any(line.plain == "received: y" for line in output)
+        assert any(line.plain == "output 0" for line in output)
+        assert any(line.plain == f"output {output_count - 1}" for line in output)
+        styled_line = next(line for line in output if line.plain == "terminal: True")
+        assert [
+            (span.start, span.end, str(span.style)) for span in styled_line.spans
+        ] == [(0, 9, "color(1)")]
+
+
+@pytest.mark.skipif(sys.platform not in {"linux", "darwin"}, reason="POSIX PTY")
+async def test_python_prompt_follows_repeated_output(tmp_path, monkeypatch):
+    pytest.importorskip("ghostty")
+    from anyshell.frontend import CommandInput, ShellApp, ShellScroll
+    from anyshell.terminal import TerminalPane
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PYTHON_HISTORY", str(tmp_path / "python_history"))
+    session = Session(LocalFileSystem(tmp_path), allow_external=True)
+    app = ShellApp(session)
+    async with app.run_test(size=(80, 20)) as pilot:
+        prompt = app.query_one(CommandInput)
+        prompt.value = f"!{quote(sys.executable)} -q"
+        await pilot.press("enter")
+        with anyio.fail_after(10):
+            while (
+                not app.query(TerminalPane)
+                or ">>>" not in app.query_one(TerminalPane).terminal.text()
+            ):
+                await anyio.sleep(0.01)
+            pane = app.query_one(TerminalPane)
+            viewport = app.query_one(ShellScroll)
+            for _ in range(2):
+                old_end = viewport.max_scroll_y
+                await pilot.press(*"print('line\\n'*50)", "enter")
+                while (
+                    viewport.max_scroll_y <= old_end
+                    or not pane.terminal.text().endswith(">>>")
+                ):
+                    await anyio.sleep(0.01)
+                await pilot.pause()
+                assert pane.has_focus and viewport.is_vertical_scroll_end
+                assert any(
+                    strip.text.strip() == ">>>"
+                    for strip in app.screen._compositor.render_strips()
+                )
+            await pilot.press("ctrl+d")
+            while not prompt.has_focus or prompt.shell._busy:
+                await anyio.sleep(0.01)
+
+
+@pytest.mark.skipif(sys.platform not in {"linux", "darwin"}, reason="POSIX PTY")
+def test_terminal_frame_preserves_cursor_gaps_and_backgrounds():
+    ghostty = pytest.importorskip("ghostty")
+    from anyshell.terminal import TerminalPane
+
+    with ghostty.Terminal(cols=20, rows=3) as terminal:
+        terminal.feed(b"a\x1b[3Cb\x1b[44m\x1b[4X\x1b[4Cc")
+        pane = TerminalPane(terminal, None, None)
+        frame = pane.render()
+        assert frame.plain.split("\n")[0] == "a   b    c"
+        assert any(
+            span.start <= 5 and span.end >= 10 and span.style.bgcolor is not None
+            for span in frame.spans
+        )
+        assert pane.allow_select
+        terminal.feed(b"\x1b[?1002h")
+        assert not pane.allow_select
+        terminal.feed(b"\x1b[?1002l")
+        assert pane.allow_select
 
 
 @pytest.fixture(params=["memory", "local"])
@@ -272,7 +533,7 @@ def test_headless_cli(backend, tmp_path):
         text=True,
         timeout=10,
     )
-    assert result.returncode == 1
+    assert result.returncode == 127
     assert "command not found" in result.stderr
 
 

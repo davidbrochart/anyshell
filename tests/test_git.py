@@ -121,6 +121,15 @@ async def test_git_calls_porcelain_on_the_shell_thread(tmp_path, monkeypatch):
     assert "\tuntracked" in lines
     assert lines[-1].startswith("no changes added to commit")
 
+    status, events = await run(session, "git status", is_terminal=True)
+    assert status == 0
+    colored = [event.value for event in events if isinstance(event.value, Text)]
+    assert [line.plain for line in colored] == ["\tmodified:   file", "\tuntracked"]
+    for line in colored:
+        assert [(span.start, span.end, span.style) for span in line.spans] == [
+            (1, len(line.plain), "#d47777")
+        ]
+
     status, events = await run(session, 'git commit -a -m "Second commit"; git status')
     assert status == 0
     assert any(
@@ -416,3 +425,95 @@ async def test_git_fetch_downloads_refs_without_touching_worktree(
     status, events = await run(shell, "git fetch origin missing")
     assert status == 1
     assert any("no remote branch" in event.value for event in events)
+
+
+async def test_git_diff_opens_anytext_view_and_switches_files(tmp_path, monkeypatch):
+    from anytext import widgets
+
+    from anyshell.diff_view import GitDiffView
+    from anyshell.frontend import CommandInput, ShellApp
+
+    for variable in ("GIT_AUTHOR", "GIT_COMMITTER"):
+        monkeypatch.setenv(f"{variable}_NAME", "AnyShell Test")
+        monkeypatch.setenv(f"{variable}_EMAIL", "test@example.org")
+
+    (tmp_path / "binary.dat").write_bytes(b"\x00before")
+    session = Session(LocalFileSystem(tmp_path))
+    status, events = await run(
+        session,
+        "git init; echo before-a > a.txt; echo before-b > b.txt; "
+        "git add .; git commit -m before; "
+        "echo after-a > a.txt; echo after-b > b.txt",
+    )
+    assert status == 0, events
+    (tmp_path / "binary.dat").write_bytes(b"\x00after")
+
+    async def wait_for(predicate):
+        with anyio.fail_after(5):
+            while not predicate():
+                await anyio.sleep(0.01)
+
+    app = ShellApp(session)
+    async with app.run_test(size=(110, 30)) as pilot:
+        prompt = app.query_one(CommandInput)
+        prompt.value = "git diff"
+        await pilot.press("enter")
+        await wait_for(lambda: bool(app.query(widgets.DiffView)))
+        view = app.query_one(GitDiffView)
+        first = view.query_one(widgets.DiffView)
+        assert first.split
+        assert not first.wrap and not first.annotations
+        search = view.query_one("#git-diff-search", widgets.Input)
+        previous = view.query_one("#git-diff-previous", widgets.Button)
+        next_match = view.query_one("#git-diff-next", widgets.Button)
+        assert previous.disabled and next_match.disabled
+        search.value = "-a"
+        await wait_for(lambda: first.match_count == 2 and not next_match.disabled)
+        await pilot.pause()
+        assert search.region.height == 3
+        row = app.screen._compositor.render_strips()[search.content_region.y].text
+        assert "-a" in row and "1/2" in row and "↑" in row and "↓" in row
+        assert all(
+            label in row for label in ("Side by side", "Wrap lines", "Show markers")
+        )
+        count = view.query_one("#git-diff-match-count", widgets.Label)
+        assert (
+            search.region.right
+            <= count.region.x
+            < previous.region.x
+            < next_match.region.x
+        )
+        assert all(
+            (control.region.y, control.region.height)
+            == (search.region.y, search.region.height)
+            for control in (count, previous, next_match)
+        )
+        await pilot.click("#git-diff-next")
+        await wait_for(lambda: first.match_index == 2)
+        await pilot.click("#git-diff-previous")
+        await wait_for(lambda: first.match_index == 1)
+
+        view.query_one("#git-diff-split", widgets.Checkbox).value = False
+        view.query_one("#git-diff-wrap", widgets.Checkbox).value = True
+        view.query_one("#git-diff-markers", widgets.Checkbox).value = True
+        await wait_for(lambda: not first.split and first.wrap and first.annotations)
+
+        view.query_one(widgets.Select).value = 1
+        await wait_for(
+            lambda: (
+                bool(view.query(widgets.DiffView))
+                and view.query_one(widgets.DiffView) is not first
+            )
+        )
+        second = view.query_one(widgets.DiffView)
+        assert search.value == "-a"
+        assert not second.split and second.wrap and second.annotations
+        assert second.match_count == 0
+
+        view.query_one(widgets.Select).value = 2
+        await wait_for(lambda: bool(view.query(widgets.RichLog)))
+        assert not view.query(widgets.DiffView)
+        assert search.disabled and previous.disabled and next_match.disabled
+
+        await pilot.press("escape")
+        await wait_for(lambda: not app.query(GitDiffView) and prompt.has_focus)

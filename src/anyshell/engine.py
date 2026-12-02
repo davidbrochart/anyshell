@@ -6,6 +6,7 @@ import keyword
 import posixpath
 import re
 import shlex
+import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, ExitStack, asynccontextmanager
 from contextvars import ContextVar
@@ -23,6 +24,7 @@ from rich.text import Text
 from . import scripting
 from .filesystem import (
     FileSystem,
+    LocalFileSystem,
     MemoryFileSystem,
     format_filesystem_error,
     resolve_path,
@@ -66,6 +68,7 @@ class PageRequest:
     lines: AsyncIterator[str | Text]
     searchable: bool = False
     handled: bool = False
+    view_factory: Callable[[], Any] | None = None
 
 
 Emitter = Callable[[Event], Awaitable[None]]
@@ -78,11 +81,15 @@ class ViewRequest:
     open(host_app) owns services for the widget's lifetime. The widget exposes
     an AnyIO closed event. Frontends mount it, wait for closure, then remove it.
     With after_command, the frontend starts that lifecycle once execution returns.
+    take_output lets a frontend transfer final output before repainting the transcript.
+    With inline, the view starts inside the shell's transcript viewport.
     """
 
     open: Callable[[Any], AbstractAsyncContextManager[Any]]
     handled: bool = False
     after_command: bool = False
+    take_output: Callable[[], list[Text]] | None = None
+    inline: bool = False
 
 
 @dataclass
@@ -333,10 +340,11 @@ class Job:
 class _ControlledStream:
     """Pause before consuming input or producing output, including redirections."""
 
-    def __init__(self, stream, context, *, is_terminal=False):
+    def __init__(self, stream, context, *, is_terminal=False, allow_pty=False):
         self.stream = stream
         self.context = context
         self.is_terminal = is_terminal
+        self.allow_pty = allow_pty
 
     def __getattr__(self, name):
         return getattr(self.stream, name)
@@ -669,8 +677,15 @@ class Session:
     command line may run alongside background jobs owned by background().
     """
 
-    def __init__(self, filesystem: FileSystem | None = None) -> None:
+    def __init__(
+        self, filesystem: FileSystem | None = None, *, allow_external: bool = False
+    ) -> None:
         self.filesystem = filesystem if filesystem is not None else MemoryFileSystem()
+        self.allow_external = (
+            allow_external
+            and isinstance(self.filesystem, LocalFileSystem)
+            and sys.platform not in {"emscripten", "wasi"}
+        )
         self.cwd = "/"
         self.history: list[str] = []
         self.commands: dict[str, Command] = {}
@@ -719,7 +734,7 @@ class Session:
             raise ShellError(f"no such job: {job_id}") from None
 
     def _child_session(self, *, foreground=False):
-        child = Session(self.filesystem)
+        child = Session(self.filesystem, allow_external=self.allow_external)
         child.cwd = self.cwd
         child.last_status = self.last_status
         child.commands = self.commands.copy()
@@ -944,8 +959,19 @@ class Session:
         with anyio.CancelScope() as scope:
             self._scope = scope
             try:
+                external = None
+                if self.allow_external:
+                    from .external import find_executable
+
+                    def external(name):
+                        try:
+                            cwd = self.filesystem.native_path(self.cwd)
+                        except OSError:
+                            return False
+                        return find_executable(name, cwd) is not None
+
                 script = scripting.compile_script(
-                    source, self.commands, self._namespace
+                    source, self.commands, self._namespace, external=external
                 )
                 if script.simple:
                     pipelines = self._prepare_pipelines(source, output_width)
@@ -1001,18 +1027,38 @@ class Session:
                 )
             commands = []
             for part in _pipeline_parts(text):
+                part = part.lstrip()
+                force_external = part.startswith("!")
+                if force_external:
+                    if not self.allow_external:
+                        raise ShellError(
+                            "external commands are unavailable in this session"
+                        )
+                    part = part[1:].lstrip()
+                    if not part:
+                        raise ShellError("!: expected an executable")
                 stage, redirections = _parse_redirections(part)
                 if resolve is not None:
                     stage = [resolve(word) for word in stage]
                     redirections = [
                         (operator, resolve(path)) for operator, path in redirections
                     ]
-                if stage[0] not in self.commands:
+                command = None if force_external else self.commands.get(stage[0])
+                if command is not None:
+                    invocation = command.prepare(stage[1:], width=output_width)
+                elif self.allow_external:
+                    from .external import ExternalInvocation
+
+                    invocation = ExternalInvocation(stage)
+                else:
                     raise ShellError(f"command not found: {stage[0]}")
-                command = self.commands[stage[0]]
-                invocation = command.prepare(stage[1:], width=output_width)
                 invocation.redirections = redirections
-                if len(stages) > 1 and command.standalone and not invocation.is_help:
+                if (
+                    len(stages) > 1
+                    and command is not None
+                    and command.standalone
+                    and not invocation.is_help
+                ):
                     raise ShellError(f"{command.name} must run outside a pipeline")
                 commands.append(invocation)
             pipelines.append((commands, text, background))
@@ -1075,6 +1121,16 @@ class Session:
                                     is_terminal
                                     and index == len(commands) - 1
                                     and stdout is send
+                                ),
+                                allow_pty=(
+                                    is_terminal
+                                    and len(commands) == 1
+                                    and not commands[index].redirections
+                                    and (
+                                        self._control is None
+                                        or self._control.retain_state
+                                        and self._control.foreground
+                                    )
                                 ),
                             ),
                         )

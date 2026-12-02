@@ -50,7 +50,7 @@ def main() -> None:
     )
     args = parser.parse_args()
     try:
-        session = Session(LocalFileSystem(args.root))
+        session = Session(LocalFileSystem(args.root), allow_external=True)
     except OSError as error:
         parser.error(str(error))
     try:
