@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+## 0.7.0 — 2026-12-02
+
+- Run host executables by name or prefix a command with `!` to choose the
+  host executable explicitly. External commands support pipelines,
+  redirection, and cancellation.
+- Add optional embedded terminals on Linux and macOS. Interactive programs
+  share the shell transcript and scrollbar, and full-screen programs can
+  take over the pane.
+- Add an interactive Git diff viewer with side-by-side and unified layouts,
+  file selection, search, line wrapping, and change markers. Require Anytext
+  9.5.0 for the released diff widget.
+- Add Git push, fetch, and remote management, and keep remote transfers
+  responsive in native sessions.
+- Support more `ls` flags, clear the screen with Ctrl+L, and restore keyboard
+  focus when clicking an unfocused pane.
+
 ## 0.6.0 — 2026-11-22
 
 - Host command-provided interactive widgets in the current pane with
