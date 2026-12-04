@@ -178,6 +178,9 @@ def _upstream_status(repo, branch, head):
 def _status_lines(repo, *, color=False):
     from dulwich import porcelain
 
+    def display_path(path):
+        return os.fsdecode(path).replace(os.sep, "/")
+
     def file_entry(entry, style):
         if color:
             return Text.assemble("\t", (entry, style))
@@ -213,7 +216,7 @@ def _status_lines(repo, *, color=False):
             ("modify", "modified"),
             ("delete", "deleted"),
         ):
-            for path in sorted(map(os.fsdecode, result.staged[kind])):
+            for path in sorted(map(display_path, result.staged[kind])):
                 lines.append(file_entry(f"{label}:   {path}", "#85bf85"))
     if result.unstaged:
         lines.extend(
@@ -224,7 +227,7 @@ def _status_lines(repo, *, color=False):
                 '  (use "git restore <file>..." to discard changes in working directory)',
             ]
         )
-        for path in sorted(map(os.fsdecode, result.unstaged)):
+        for path in sorted(map(display_path, result.unstaged)):
             label = (
                 "modified"
                 if os.path.lexists(os.path.join(repo.path, path))
@@ -241,7 +244,7 @@ def _status_lines(repo, *, color=False):
         )
         lines.extend(
             file_entry(path, "#d47777")
-            for path in sorted(map(os.fsdecode, result.untracked))
+            for path in sorted(map(display_path, result.untracked))
         )
     if not staged:
         if result.unstaged:

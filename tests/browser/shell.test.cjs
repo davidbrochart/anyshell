@@ -183,7 +183,7 @@ test(`Python commands, pipelines and cancellation work with a ${promptPosition} 
     }
     await command('git init browser-repo; cd browser-repo; echo hello > hello.txt; git add hello.txt; git status');
     assert.equal(await python("session.last_status == 0 and Path('/workspace/browser-repo/.git/HEAD').is_file()"), true);
-    assert.equal(await python("[e.value for e in browser_app.query_one('Shell').output if e.kind == 'output'][-1].strip()"), 'new file:   hello.txt');
+    assert.equal(await python("[e.value for e in browser_app.query_one('Shell').output if e.kind == 'output'][-1].plain.strip()"), 'new file:   hello.txt');
     await command('git commit -m "Browser commit"');
     assert.equal(await python("session.last_status"), 0, await python("str([e.value for e in browser_app.query_one('Shell').output if e.kind == 'error'][-1:])"));
     await page.keyboard.type('git log -n 1 --oneline');
