@@ -749,12 +749,15 @@ class Shell(Vertical, can_focus=True):
                 ):
                     transcript.write(event.value)
                 else:
-                    transcript.write(
-                        Text(
-                            format_value(event.value),
-                            style="red" if event.kind == "error" else "",
-                        )
+                    value = format_value(event.value)
+                    style = "red" if event.kind == "error" else ""
+                    # Measure terminal escapes as styling instead of visible cells.
+                    text = (
+                        Text.from_ansi(value, style=style)
+                        if "\x1b" in value
+                        else Text(value, style=style)
                     )
+                    transcript.write(text)
 
     def action_cancel(self) -> None:
         self.cancel()

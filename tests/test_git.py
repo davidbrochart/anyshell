@@ -29,6 +29,31 @@ async def run(session, source, *, is_terminal=False):
     return result.status, events
 
 
+async def test_git_restore_staged_preserves_worktree(tmp_path, monkeypatch):
+    for variable in ("GIT_AUTHOR", "GIT_COMMITTER"):
+        monkeypatch.setenv(f"{variable}_NAME", "AnyShell Test")
+        monkeypatch.setenv(f"{variable}_EMAIL", "test@example.org")
+    (tmp_path / "sub").mkdir()
+    session = Session(LocalFileSystem(tmp_path))
+    status, events = await run(
+        session,
+        "git init; cd sub; echo original > LICENSE; git add LICENSE; git commit -m initial; "
+        "echo modified > LICENSE; echo added > new; git add LICENSE new; "
+        "git restore --staged LICENSE new; git status",
+    )
+    assert status == 0, events
+    lines = [event.value for event in events if event.kind == "output"]
+    assert "Changes to be committed:" not in lines
+    assert "\tmodified:   sub/LICENSE" in lines
+    assert "\tsub/new" in lines
+    assert (tmp_path / "sub" / "LICENSE").read_text().splitlines() == ["modified"]
+    assert (tmp_path / "sub" / "new").read_text().splitlines() == ["added"]
+
+    status, events = await run(session, "git restore LICENSE")
+    assert status == 0, events
+    assert (tmp_path / "sub" / "LICENSE").read_text().splitlines() == ["original"]
+
+
 async def test_git_uses_session_cwd_and_passes_paths_to_porcelain(tmp_path):
     repo = tmp_path / "repo"
     (repo / "subdir").mkdir(parents=True)
@@ -115,7 +140,11 @@ async def test_git_calls_porcelain_on_the_shell_thread(tmp_path, monkeypatch):
     )
     assert status == 0
     lines = [event.value for event in events if event.kind == "output"]
-    assert "Changes not staged for commit:" in lines
+    heading = lines.index("Changes not staged for commit:")
+    assert lines[heading + 1 : heading + 3] == [
+        '  (use "git add <file>..." to update what will be committed)',
+        '  (use "git restore <file>..." to discard changes in working directory)',
+    ]
     assert "\tmodified:   file" in lines
     assert "Untracked files:" in lines
     assert "\tuntracked" in lines
@@ -129,6 +158,20 @@ async def test_git_calls_porcelain_on_the_shell_thread(tmp_path, monkeypatch):
         assert [(span.start, span.end, span.style) for span in line.spans] == [
             (1, len(line.plain), "#d47777")
         ]
+
+    status, events = await run(session, "git add file; git status", is_terminal=True)
+    assert status == 0
+    lines = [event.value for event in events if event.kind == "output"]
+    heading = lines.index("Changes to be committed:")
+    assert lines[heading + 1] == '  (use "git restore --staged <file>..." to unstage)'
+    staged = next(
+        event.value
+        for event in events
+        if isinstance(event.value, Text) and event.value.plain == "\tmodified:   file"
+    )
+    assert [(span.start, span.end, span.style) for span in staged.spans] == [
+        (1, len(staged.plain), "#85bf85")
+    ]
 
     status, events = await run(session, 'git commit -a -m "Second commit"; git status')
     assert status == 0
