@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.8.0 — 2026-12-04
+
+- Add `git restore` for restoring working files and `git restore --staged`
+  for unstaging changes. Show status hints and color staged entries green.
+- Support recursive searches with `grep -r` or `grep --recursive`.
+- Decode ANSI colors before wrapping transcript output to keep terminal
+  redraws aligned.
+
 ## 0.7.0 — 2026-12-02
 
 - Run host executables by name or prefix a command with `!` to choose the
