@@ -586,6 +586,25 @@ async def test_output_selection_handles_unicode_and_multiple_lines():
         assert app.clipboard == "界bé\nsec"
 
 
+async def test_grep_measures_ansi_styles_as_zero_width():
+    from anyshell.frontend import Transcript
+
+    fs = MemoryFileSystem({"ci.log": "foo " + "x" * 50 + "\x1b[32mPASSED\x1b[0m\n"})
+    app = ShellApp(Session(fs))
+    async with app.run_test(size=(80, 20)) as pilot:
+        prompt = app.query_one(CommandInput)
+        prompt.value = "grep -r foo"
+        await pilot.press("enter")
+        log = app.query_one(Transcript)
+        await wait_until(lambda: len(log.lines) > 1 and not prompt.shell._busy)
+        line = log.lines[1]
+        assert line.text.rstrip() == "./ci.log:foo " + "x" * 50 + "PASSED"
+        assert any(
+            segment.text.strip() == "PASSED" and segment.style.color.number == 2
+            for segment in line
+        )
+
+
 @pytest.mark.parametrize("text_style", ["", "white", "bold white", "blue", "dim red"])
 async def test_selection_changes_only_background(text_style):
     from anytext.geometry import Offset

@@ -393,12 +393,55 @@ async def grep(
     ignore_case: Annotated[
         bool, Parameter(name=["--ignore-case", "-i"], help="Ignore letter case.")
     ] = False,
+    recursive: Annotated[
+        bool,
+        Parameter(name=["--recursive", "-r"], help="Search directories recursively."),
+    ] = False,
     ctx: Context,
     stdin,
     stdout,
 ):
     expression = re.compile(pattern, re.IGNORECASE if ignore_case else 0)
-    if files:
+    if recursive:
+        roots = files or (".",)
+        errors = []
+        for root in roots:
+            path = ctx.resolve(root)
+            directory = ctx.fs.is_dir(path)
+            stack = [(path, root, "directory" if directory else "file")]
+            while stack:
+                await ctx.checkpoint()
+                path, name, kind = stack.pop()
+                try:
+                    if kind == "directory":
+                        stack.extend(
+                            (
+                                posixpath.join(path, entry["name"]),
+                                posixpath.join(name, entry["name"]),
+                                entry["type"],
+                            )
+                            for entry in reversed(ctx.fs.listdir(path))
+                            if entry["type"] != "symlink"
+                        )
+                        continue
+                    for line in ctx.fs.read_lines(path):
+                        if expression.search(line):
+                            await stdout.send(
+                                f"{name}:{line}"
+                                if directory or len(roots) > 1
+                                else line
+                            )
+                        else:
+                            await ctx.checkpoint()
+                except UnicodeDecodeError:
+                    continue
+                except OSError as error:
+                    errors.append(
+                        f"{name!r}: {format_filesystem_error(error, ctx.fs, include_path=False)}"
+                    )
+        if errors:
+            raise ShellError("; ".join(errors))
+    elif files:
         for name in files:
             for line in ctx.fs.read_lines(ctx.resolve(name)):
                 if expression.search(line):

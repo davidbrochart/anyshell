@@ -150,6 +150,22 @@ async def test_typed_builtin_options_and_end_of_options():
     assert not any("ctx" in name or "stdout" in name for name in options)
 
 
+async def test_grep_recurses_from_working_directory(filesystem):
+    filesystem.mkdir("/docs/nested")
+    filesystem.write_text("/docs/top.txt", "foo top\nother\n")
+    filesystem.write_text("/docs/nested/deep.txt", "FOO deep\n")
+    filesystem.write_text("/unrelated.txt", "foo outside\n")
+    session = Session(filesystem)
+
+    result, values, _ = await execute(session, "cd docs; grep -ri foo")
+    assert result.status == 0
+    assert values == ["./nested/deep.txt:FOO deep", "./top.txt:foo top"]
+
+    result, values, _ = await execute(session, "grep --recursive foo nested top.txt")
+    assert result.status == 0
+    assert values == ["top.txt:foo top"]
+
+
 def test_headless_long_listing(tmp_path):
     (tmp_path / "visible.txt").write_text("é", encoding="utf-8")
     result = subprocess.run(

@@ -60,17 +60,77 @@ async def init(path: str = ".", *, bare: bool = False, ctx: GitContext):
     _run(ctx, "init", _local(ctx)._path(ctx.resolve(path)), bare=bare)
 
 
+def _git_paths(ctx, names):
+    fs = _local(ctx)
+    for name in names:
+        logical = ctx.resolve(name)
+        parent, _, basename = logical.rpartition("/")
+        # Resolve the parent so Git commands can address the symlink itself.
+        yield fs.native_path(parent) / basename
+
+
 @_app.command(name="add")
 async def add(path: str, *paths: str, ctx: GitContext):
     """Stage files or directories."""
-    fs = _local(ctx)
-    targets = []
-    for name in (path, *paths):
-        logical = ctx.resolve(name)
-        parent, _, basename = logical.rpartition("/")
-        # Resolve the parent so Dulwich can stage the symlink itself.
-        targets.append(fs._path(parent) / basename)
-    _run(ctx, "add", targets)
+    _run(ctx, "add", list(_git_paths(ctx, (path, *paths))))
+
+
+def _restore_paths(repo, targets, *, staged):
+    from dulwich import porcelain
+    from dulwich.index import index_entry_from_tree_entry
+    from dulwich.object_store import iter_tree_contents
+
+    index = repo.open_index()
+    source = {}
+    if staged:
+        try:
+            tree = repo[repo.head()].tree
+        except KeyError:
+            raise ShellError("could not resolve HEAD") from None
+        source = {
+            entry.path: entry for entry in iter_tree_contents(repo.object_store, tree)
+        }
+
+    available = set(index) | source.keys()
+    selected = set()
+    for target in targets:
+        try:
+            relative = target.relative_to(Path(repo.path))
+        except ValueError:
+            raise ShellError(
+                f"path is outside the Git repository: {target.name}"
+            ) from None
+        key = os.fsencode(relative.as_posix())
+        matches = (
+            available
+            if relative == Path(".")
+            else {
+                entry
+                for entry in available
+                if entry == key or entry.startswith(key + b"/")
+            }
+        )
+        if not matches:
+            raise ShellError(
+                f"pathspec '{relative.as_posix()}' did not match any files"
+            )
+        selected.update(matches)
+
+    if not staged:
+        porcelain.restore(repo, sorted(selected))
+        return
+    for path in selected:
+        if (entry := source.get(path)) is not None:
+            index[path] = index_entry_from_tree_entry(entry.mode, entry.sha)
+        else:
+            del index[path]
+    index.write()
+
+
+@_app.command(name="restore")
+async def restore(path: str, *paths: str, staged: bool = False, ctx: GitContext):
+    """Restore working tree files or unstage changes with --staged."""
+    _run(ctx, _restore_paths, list(_git_paths(ctx, (path, *paths))), staged=staged)
 
 
 def _current_branch(repo):
@@ -118,11 +178,13 @@ def _upstream_status(repo, branch, head):
 def _status_lines(repo, *, color=False):
     from dulwich import porcelain
 
-    def working_tree_entry(entry):
-        line = f"\t{entry}"
+    def display_path(path):
+        return os.fsdecode(path).replace(os.sep, "/")
+
+    def file_entry(entry, style):
         if color:
-            return Text.assemble("\t", (entry, "#d47777"))
-        return line
+            return Text.assemble("\t", (entry, style))
+        return f"\t{entry}"
 
     result = porcelain.status(repo)
     branch = _current_branch(repo)
@@ -142,29 +204,36 @@ def _status_lines(repo, *, color=False):
 
     staged = any(result.staged.values())
     if staged:
-        lines.extend(["", "Changes to be committed:"])
+        lines.extend(
+            [
+                "",
+                "Changes to be committed:",
+                '  (use "git restore --staged <file>..." to unstage)',
+            ]
+        )
         for kind, label in (
             ("add", "new file"),
             ("modify", "modified"),
             ("delete", "deleted"),
         ):
-            for path in sorted(map(os.fsdecode, result.staged[kind])):
-                lines.append(f"\t{label}:   {path}")
+            for path in sorted(map(display_path, result.staged[kind])):
+                lines.append(file_entry(f"{label}:   {path}", "#85bf85"))
     if result.unstaged:
         lines.extend(
             [
                 "",
                 "Changes not staged for commit:",
                 '  (use "git add <file>..." to update what will be committed)',
+                '  (use "git restore <file>..." to discard changes in working directory)',
             ]
         )
-        for path in sorted(map(os.fsdecode, result.unstaged)):
+        for path in sorted(map(display_path, result.unstaged)):
             label = (
                 "modified"
                 if os.path.lexists(os.path.join(repo.path, path))
                 else "deleted"
             )
-            lines.append(working_tree_entry(f"{label}:   {path}"))
+            lines.append(file_entry(f"{label}:   {path}", "#d47777"))
     if result.untracked:
         lines.extend(
             [
@@ -174,8 +243,8 @@ def _status_lines(repo, *, color=False):
             ]
         )
         lines.extend(
-            working_tree_entry(path)
-            for path in sorted(map(os.fsdecode, result.untracked))
+            file_entry(path, "#d47777")
+            for path in sorted(map(display_path, result.untracked))
         )
     if not staged:
         if result.unstaged:
