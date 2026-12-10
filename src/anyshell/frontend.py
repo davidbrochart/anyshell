@@ -14,14 +14,16 @@ from anytext.binding import Binding
 from anytext.containers import Horizontal, HorizontalScroll, Vertical, VerticalScroll
 from anytext.message import Message
 from anytext.widget import Widget
-from anytext.widgets import Footer, OptionList, RichLog, Static, TextArea
+from anytext.widgets import DiffView, Footer, OptionList, Static, TextArea
 from anytext.widgets._footer import FooterKey
 from rich.cells import cell_len
+from rich.markdown import Markdown
 from rich.protocol import is_renderable
 from rich.text import Text
 
+from .diff_view import GitDiffView
 from .editor import FileEditor
-from .engine import Event, Session, ShellError, is_complete
+from .engine import DiffOutput, Event, Session, ShellError, is_complete
 from .log import SelectableLog
 from .pager import Pager
 from .presentation import format_value
@@ -162,7 +164,7 @@ class CommandInput(TextArea):
     def action_history_previous(self) -> None:
         if self.shell.completion_open:
             self.shell.move_completion(-1)
-        elif "\n" in self.value:
+        elif "\n" in self.value and not self._at_recalled_history_end:
             self.action_cursor_up()
         else:
             self.shell.history_move(-1)
@@ -170,10 +172,21 @@ class CommandInput(TextArea):
     def action_history_next(self) -> None:
         if self.shell.completion_open:
             self.shell.move_completion(1)
-        elif "\n" in self.value:
+        elif "\n" in self.value and not self._at_recalled_history_end:
             self.action_cursor_down()
         else:
             self.shell.history_move(1)
+
+    @property
+    def _at_recalled_history_end(self) -> bool:
+        shell = self.shell
+        history = shell.session.history
+        index = shell._history_index
+        return (
+            self.cursor_position == len(self.value)
+            and index < len(history)
+            and self.value == history[index]
+        )
 
     def action_older_command(self) -> None:
         self.shell.history_move(-1)
@@ -197,7 +210,9 @@ class CommandInput(TextArea):
         if self.shell.completion_open:
             self.shell.accept_completion()
         elif not self.shell._busy:
-            if is_complete(self.value, self.shell.session.commands):
+            if self.value.lstrip().startswith("?") or is_complete(
+                self.value, self.shell.session.commands
+            ):
                 self.action_force_submit()
             else:
                 self.action_newline()
@@ -269,6 +284,15 @@ class ShellScroll(VerticalScroll, can_focus=False):
     """One scrollback area containing both the transcript and the active prompt."""
 
     _follow_prompt = True
+
+    def transcript_rows(self) -> int:
+        return sum(
+            len(child.lines)
+            if isinstance(child, Transcript)
+            else int(child.styles.height.value)
+            for child in self.children
+            if isinstance(child, (Transcript, DiffView))
+        )
 
     def show_tail(self, rows: int, height: int) -> None:
         """Position the next layout using its height, before geometry updates."""
@@ -349,6 +373,23 @@ class Transcript(SelectableLog, can_focus=False):
         return result
 
 
+class TranscriptDiff(DiffView):
+    """Fit the frame to the rendered diff, with scrolling for longer patches."""
+
+    def _rebuild(self) -> None:
+        super()._rebuild()
+        panes = (
+            (self._original, self._modified)
+            if self._panes.display
+            else (self._unified,)
+        )
+        rows = max(pane.virtual_size.height for pane in panes)
+        scrollbar = max(pane.scrollbar_size_horizontal for pane in panes)
+        height = min(12, max(1, rows) + scrollbar) + self.styles.gutter.height
+        if self.styles.height.value != height:
+            self.styles.height = height
+
+
 class Shell(Vertical, can_focus=True):
     """Embeddable shell UI. Supply a session to retain state across remounts."""
 
@@ -401,7 +442,13 @@ class Shell(Vertical, can_focus=True):
     Shell #shell-scroll { height: 1fr; background: $surface; scrollbar-gutter: stable; }
     Shell Transcript { height: 0; min-height: 0; overflow: hidden hidden; }
     Shell.bottom-prompt ShellScroll > Transcript { min-height: 100%; }
+    Shell.bottom-prompt ShellScroll.-has-diffs > Transcript { min-height: 0; }
+    Shell.bottom-prompt ShellScroll.-chat-streaming > Transcript { min-height: 0; }
     Shell.bottom-prompt ShellScroll.-live-terminal > Transcript { min-height: 0; }
+    ShellScroll > DiffView.transcript-extra {
+        border: solid $surface-lighten-2;
+        margin: 0 1;
+    }
     Shell PagerLog, Shell.inline-prompt PagerLog {
         height: 1fr; min-height: 0; padding: 0 1; overflow: auto auto;
     }
@@ -433,9 +480,13 @@ class Shell(Vertical, can_focus=True):
         self._history_index = len(self.session.history)
         self._draft = ""
         self.output: deque[Event] = deque(maxlen=5000)
+        self._chat_preview: Transcript | None = None
+        self._chat_markdown = ""
+        self._chat_refresh_pending = False
         self._busy = False
         self._restore_prompt_focus = False
         self._active_view = None
+        self._git_diff: GitDiffView | None = None
         self._pending_view = None
         self._completions: list[str] = []
         self._completion_source: str | None = None
@@ -459,6 +510,13 @@ class Shell(Vertical, can_focus=True):
             yield Static(f"{self.session.cwd} ❯", id="prompt")
             yield CommandInput()
         yield RunningCursor()
+
+    def _transcript(self) -> Transcript:
+        return next(
+            log
+            for log in reversed(list(self.query(Transcript)))
+            if log is not self._chat_preview
+        )
 
     def compose(self) -> ComposeResult:
         with Vertical(id="shell-terminal"):
@@ -502,7 +560,7 @@ class Shell(Vertical, can_focus=True):
                 if self.prompt_position == "inline":
                     viewport = self.query_one(ShellScroll)
                     viewport.anchor(
-                        len(self.query_one(Transcript).lines) + 1
+                        viewport.transcript_rows() + 1
                         > viewport.scrollable_content_region.height
                     )
                     viewport.scroll_end(
@@ -514,7 +572,7 @@ class Shell(Vertical, can_focus=True):
                 else:
                     viewport = self.query_one(ShellScroll)
                     viewport.anchor(
-                        len(self.query_one(Transcript).lines)
+                        viewport.transcript_rows()
                         > viewport.scrollable_content_region.height
                     )
                     viewport.scroll_end(animate=False, force=True, immediate=True)
@@ -583,9 +641,7 @@ class Shell(Vertical, can_focus=True):
             event.input.value = ""
             self._history_index = len(self.session.history)
             self._draft = ""
-            self.query_one(RichLog).write(
-                Text(f"{self.session.cwd} ❯", style="bold cyan")
-            )
+            self._transcript().write(Text(f"{self.session.cwd} ❯", style="bold cyan"))
             self._request_prompt_scroll()
             return
         self._busy = True
@@ -601,9 +657,7 @@ class Shell(Vertical, can_focus=True):
         event.input.value = ""
         prefix = f"{self.session.cwd} ❯ "
         displayed_source = source.replace("\n", "\n" + " " * cell_len(prefix))
-        self.query_one(RichLog).write(
-            Text(prefix + displayed_source, style="bold cyan")
-        )
+        self._transcript().write(Text(prefix + displayed_source, style="bold cyan"))
         self.run_worker(
             self._execute(source), name="shell-command", exit_on_error=False
         )
@@ -611,7 +665,7 @@ class Shell(Vertical, can_focus=True):
     async def _execute(self, source: str) -> None:
         try:
             await self._jobs_ready.wait()
-            width = max(1, self.query_one(RichLog).scrollable_content_region.width)
+            width = max(1, self._transcript().scrollable_content_region.width)
             await self.session.execute(
                 source, self.receive, output_width=width, is_terminal=True
             )
@@ -643,12 +697,15 @@ class Shell(Vertical, can_focus=True):
             self.query_one(RunningCursor).display = False
             self.query_one("#command-line").display = True
             self.query_one(CommandInput).read_only = False
-            if restore_focus:
+            if restore_focus and (
+                self._git_diff is None or self._git_diff.terminal_visible
+            ):
                 self.query_one(CommandInput).focus(scroll_visible=False)
             self._request_prompt_scroll()
 
     async def _show_view(self, view, *, take_output=None, inline=False) -> None:
         terminal = self.query_one("#shell-terminal")
+        git_diff = self._git_diff
         owned_focus = self.has_focus_within
         self.dismiss_completion()
         try:
@@ -656,6 +713,8 @@ class Shell(Vertical, can_focus=True):
                 if not inline:
                     terminal.display = False
                     terminal.disabled = True
+                    if git_diff is not None:
+                        git_diff.display = False
                 self._active_view = view
                 await (self.query_one(ShellScroll) if inline else self).mount(view)
                 if (first_frame := getattr(view, "first_frame", None)) is not None:
@@ -685,19 +744,19 @@ class Shell(Vertical, can_focus=True):
                 self._active_view = None
                 terminal.disabled = False
                 terminal.display = True
+                if git_diff is not None:
+                    git_diff.display = True
                 if take_output is not None and self.is_attached and not self._pruning:
                     for line in take_output():
                         await self.receive(Event("output", line))
-                    transcript = self.query_one(Transcript)
                     viewport = self.query_one(ShellScroll)
+                    rows = viewport.transcript_rows()
                     prompt_rows = self.query_one("#command-line").styles.height.value
                     if self.prompt_position == "inline":
-                        viewport.show_tail(
-                            len(transcript.lines) + 1, self.content_size.height
-                        )
+                        viewport.show_tail(rows + 1, self.content_size.height)
                     else:
                         viewport.show_tail(
-                            len(transcript.lines),
+                            rows,
                             self.content_size.height - int(prompt_rows),
                         )
                 if restore_focus:
@@ -706,17 +765,99 @@ class Shell(Vertical, can_focus=True):
                         self.query_one(CommandInput).focus(scroll_visible=False)
                 self._request_prompt_scroll()
 
+    async def _open_git_diff(self, view: GitDiffView) -> None:
+        visible = self._git_diff is not None and self._git_diff.terminal_visible
+        if self._git_diff is not None:
+            await self._close_git_diff()
+        terminal = self.query_one("#shell-terminal")
+        await self.mount(view)
+        self._git_diff = view
+        terminal.reparent(view.query_one("#git-diff-terminal"))
+        view.show_terminal(visible)
+
+    @on(GitDiffView.Closed)
+    async def _close_git_diff(self) -> None:
+        view = self._git_diff
+        if view is not None:
+            self._git_diff = None
+            self.query_one("#shell-terminal").reparent(self)
+            await view.remove()
+            target = (
+                self.query_one(RunningCursor)
+                if self._busy and self.prompt_position == "inline"
+                else self.query_one(CommandInput)
+            )
+            target.focus(scroll_visible=False)
+            self._request_prompt_scroll()
+
+    @on(GitDiffView.TerminalRequested)
+    def _diff_terminal_requested(self, event: GitDiffView.TerminalRequested) -> None:
+        view = self._git_diff
+        if view is None:
+            return
+        visible = event.draft is not None or not view.terminal_visible
+        view.show_terminal(visible)
+        if event.draft is not None:
+            editor = self.query_one(CommandInput)
+            editor.value = event.draft
+            editor.cursor_position = len(event.draft)
+        if visible:
+            target = (
+                self.query_one(RunningCursor)
+                if self._busy and self.prompt_position == "inline"
+                else self.query_one(CommandInput)
+            )
+            target.focus(scroll_visible=False)
+            self._request_prompt_scroll()
+
+    async def _append_chat_delta(self, delta: str) -> None:
+        self._chat_markdown += delta
+        if self._chat_preview is None:
+            viewport = self.query_one(ShellScroll)
+            viewport.add_class("-chat-streaming")
+            self._chat_preview = Transcript(wrap=True, markup=False, min_width=1)
+            await viewport.mount(self._chat_preview, after=self._transcript())
+            self._render_chat_preview()
+        elif not self._chat_refresh_pending:
+            self._chat_refresh_pending = True
+            self.set_timer(1 / 30, self._render_chat_preview)
+
+    def _render_chat_preview(self) -> None:
+        self._chat_refresh_pending = False
+        if self._chat_preview is not None:
+            self._chat_preview.clear()
+            self._chat_preview.write(Markdown(self._chat_markdown))
+
+    async def _remove_chat_preview(self) -> str:
+        preview, self._chat_preview = self._chat_preview, None
+        markdown, self._chat_markdown = self._chat_markdown, ""
+        if preview is not None:
+            await preview.remove()
+            self.query_one(ShellScroll).remove_class("-chat-streaming")
+        return markdown
+
     async def receive(self, event: Event) -> None:
+        if event.kind == "chat_delta":
+            if self.is_attached and not self._pruning:
+                await self._append_chat_delta(event.value)
+            return
         self.output.append(event)
         if not self.is_attached or self._pruning:
             return
+        if self._chat_preview is not None:
+            if event.kind == "output" and isinstance(event.value, Markdown):
+                await self._remove_chat_preview()
+            elif event.kind == "status":
+                partial = await self._remove_chat_preview()
+                if partial.strip():
+                    self._transcript().write(Markdown(partial))
         if event.kind == "view" and event.value.after_command:
             if self._pending_view is not None:
                 raise ShellError("a view is already waiting to open")
             self._pending_view = event.value
             event.value.handled = True
             return
-        transcript = self.query_one(RichLog)
+        transcript = self._transcript()
         if event.kind in {"edit", "page", "view"}:
             event.value.handled = True
             take_output = None
@@ -733,10 +874,49 @@ class Shell(Vertical, can_focus=True):
                     view = request.view_factory() if request.view_factory else None
                     if view is None:
                         view = Pager(request)
-                await self._show_view(view, take_output=take_output, inline=inline)
+                if isinstance(view, GitDiffView):
+                    await self._open_git_diff(view)
+                else:
+                    await self._show_view(view, take_output=take_output, inline=inline)
         elif event.kind == "clear":
-            transcript.clear()
+            await self._remove_chat_preview()
+            viewport = self.query_one(ShellScroll)
+            await viewport.query(".transcript-extra").remove()
+            viewport.remove_class("-has-diffs")
+            self._transcript().clear()
             self.output.clear()
+        elif event.kind == "output" and isinstance(event.value, DiffOutput):
+            patch = event.value
+            try:
+                diff = TranscriptDiff.from_unified_diff(
+                    patch.patch,
+                    split=True,
+                    wrap=False,
+                    annotations=False,
+                    classes="transcript-extra",
+                )
+            except ValueError:
+                transcript.write(Text(str(patch)))
+            else:
+                if patch.path:
+                    diff.border_title = Text(patch.path)
+                diff.styles.height = 3
+                viewport = self.query_one(ShellScroll)
+                follow = viewport._follow_prompt
+                viewport.add_class("-has-diffs")
+                await viewport.mount(
+                    diff,
+                    Transcript(
+                        wrap=True,
+                        markup=False,
+                        max_lines=5000,
+                        min_width=1,
+                        classes="transcript-extra",
+                    ),
+                    after=transcript,
+                )
+                if follow:
+                    self._request_prompt_scroll()
         else:
             if event.kind == "job":
                 job = event.value

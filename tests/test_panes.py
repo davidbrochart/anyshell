@@ -2,10 +2,11 @@
 
 import anyio
 import pytest
-from anytext.widgets import SplitPane
+from anytext.widgets import DiffView, SplitPane
+from rich.markdown import Markdown
 
-from anyshell import Command, MemoryFileSystem, Session
-from anyshell.frontend import CommandInput, Shell, ShellApp
+from anyshell import Command, DiffOutput, Event, MemoryFileSystem, Session
+from anyshell.frontend import CommandInput, Shell, ShellApp, ShellScroll, Transcript
 from anyshell.panes import ShellWorkspace
 
 
@@ -13,6 +14,130 @@ async def wait_until(predicate):
     with anyio.fail_after(5):
         while not predicate():
             await anyio.sleep(0.01)
+
+
+async def test_inline_chat_keeps_a_conversation_per_pane():
+    closed = []
+
+    class Chat:
+        def __init__(self):
+            self.messages = []
+
+        async def prompt(self, session, text, emit, **kwargs):
+            self.messages.append(text)
+            await emit(Event("output", " / ".join(self.messages)))
+
+        async def aclose(self):
+            closed.append(self.messages)
+
+    session = Session()
+    session.chat_factory = Chat
+    app = ShellApp(session)
+    async with app.run_test() as pilot:
+        workspace = app.query_one(ShellWorkspace)
+
+        async def submit(source, expected):
+            pane = workspace.active
+            pane.query_one(CommandInput).value = source
+            await pilot.press("enter")
+            await wait_until(lambda: not pane._busy and pane.session.history)
+            assert pane.output[-2] == Event("output", expected)
+
+        await submit("?first's (draft", "first's (draft")
+        await submit("echo shell", "shell")
+        await submit("? second", "first's (draft / second")
+        await pilot.press("alt+v")
+        await submit("?separate", "separate")
+        await pilot.press("alt+w")
+        await wait_until(lambda: ["separate"] in closed)
+    assert ["first's (draft", "second"] in closed
+
+
+@pytest.mark.parametrize("question", ["?hello", "?hello\nworld"])
+async def test_inline_chat_renders_markdown_before_reply_finishes(question):
+    next_chunk = anyio.Event()
+    finish = anyio.Event()
+
+    class Chat:
+        async def prompt(self, session, text, emit, **kwargs):
+            await emit(Event("chat_delta", "**Hello**"))
+            await next_chunk.wait()
+            await emit(Event("chat_delta", " world"))
+            await finish.wait()
+            await emit(Event("output", Markdown("**Hello** world")))
+
+        async def aclose(self):
+            pass
+
+    session = Session()
+    session.chat_factory = Chat
+    app = ShellApp(session)
+    async with app.run_test() as pilot:
+        pane = app.query_one(Shell)
+        editor = pane.query_one(CommandInput)
+        editor.value = "echo shell"
+        await pilot.press("enter")
+        await wait_until(lambda: not pane._busy and editor.has_focus)
+        editor.value = question
+        await pilot.press("enter")
+
+        def preview_text():
+            return " ".join(line.text for line in pane._chat_preview.lines)
+
+        await wait_until(
+            lambda: pane._chat_preview is not None and "Hello" in preview_text()
+        )
+        assert "**" not in preview_text()
+        next_chunk.set()
+        await wait_until(lambda: "Hello world" in preview_text())
+        finish.set()
+        await wait_until(lambda: not pane._busy)
+        assert pane._chat_preview is None
+        assert (
+            sum("Hello world" in line.text for line in pane.query_one(Transcript).lines)
+            == 1
+        )
+        await pilot.press("up")
+        assert editor.value == question
+        await pilot.press("up")
+        assert editor.value == "echo shell"
+        await pilot.press("down")
+        assert editor.value == question
+        await pilot.press("down")
+        assert editor.value == ""
+
+
+@pytest.mark.parametrize("prompt_position", ["inline", "bottom"])
+async def test_chat_diff_widget_stays_between_transcript_segments(prompt_position):
+    app = ShellApp(prompt_position=prompt_position)
+    async with app.run_test() as pilot:
+        pane = app.query_one(Shell)
+        patch = DiffOutput(
+            "--- notes.txt\n+++ notes.txt\n@@ -1 +1 @@\n-old\n+new\n", "/notes.txt"
+        )
+        await pane.receive(Event("output", "Before the edit"))
+        await pane.receive(Event("output", patch))
+        await pane.receive(Event("output", "After the edit"))
+        await pilot.pause()
+
+        children = list(pane.query_one(ShellScroll).children)
+        widget = pane.query_one(DiffView)
+        index = children.index(widget)
+        before, after = children[index - 1], children[index + 1]
+        assert widget.border_title == "/notes.txt"
+        assert widget.region.height == 3  # One side-by-side row and two border rows.
+        assert isinstance(before, Transcript) and isinstance(after, Transcript)
+        assert "Before the edit" in before.lines[-1].text
+        assert "After the edit" in after.lines[-1].text
+        assert before.region.bottom <= widget.region.y < after.region.y
+
+        await pilot.resize_terminal(15, 24)
+        # Two unified rows and borders.
+        await wait_until(lambda: widget.region.height == 4)
+
+        await pane.receive(Event("clear"))
+        assert not pane.query(DiffView)
+        assert not pane.query_one(Transcript).lines
 
 
 @pytest.mark.parametrize("prompt_position", ["inline", "bottom"])

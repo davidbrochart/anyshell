@@ -356,12 +356,29 @@ def _diff_revisions(repo, revision, revision2, *, staged, outstream):
     porcelain.diff(
         repo, resolve(revision), resolve(revision2), staged=staged, outstream=outstream
     )
+    if revision2 is not None:
+        revisions = (
+            f"Git revision `{revision}`" if revision is not None else "Git empty tree",
+            f"Git revision `{revision2}`",
+        )
+    elif staged:
+        baseline = revision or ("HEAD" if repo.refs.follow(b"HEAD")[1] else None)
+        revisions = (
+            f"Git revision `{baseline}`" if baseline is not None else "Git empty tree",
+            "Git index",
+        )
+    else:
+        revisions = (
+            f"Git revision `{revision}`" if revision is not None else "Git index",
+            "Git working tree",
+        )
+    return Path(repo.path), revisions
 
 
-def _make_diff_view(patch):
+def _make_diff_view(patch, **options):
     from .diff_view import GitDiffView
 
-    return GitDiffView(patch)
+    return GitDiffView(patch, **options)
 
 
 @_app.command(name="diff")
@@ -375,7 +392,9 @@ async def diff(
 ):
     """Compare the working tree, index, or two commit revisions."""
     output = BytesIO()
-    _run(ctx, _diff_revisions, revision, revision2, staged=staged, outstream=output)
+    repo, revisions = _run(
+        ctx, _diff_revisions, revision, revision2, staged=staged, outstream=output
+    )
     patch = output.getvalue().decode("utf-8", errors="replace")
     lines = patch.splitlines()
     await _page_output(
@@ -384,7 +403,13 @@ async def diff(
         "git diff",
         lines,
         styled=_color_diff(lines),
-        view_factory=partial(_make_diff_view, patch),
+        view_factory=partial(
+            _make_diff_view,
+            patch,
+            chat=ctx.shell_session.chat_factory is not None,
+            repo_root="/" + "/".join(repo.relative_to(_local(ctx).root).parts),
+            revisions=revisions,
+        ),
     )
 
 
@@ -409,13 +434,15 @@ def _branch_listing(repo):
 async def branch(name: str | None = None, *, ctx: GitContext, stdout: GitOutput):
     """List branches or create a branch at HEAD."""
     if name is None:
-        for line in _run(ctx, _branch_listing):
-            if stdout.is_terminal and line.startswith("* "):
-                current = Text(line)
-                current.stylize("green", 2)
-                await stdout.send(current)
-                continue
-            await stdout.send(line)
+        lines = _run(ctx, _branch_listing)
+        if stdout.is_terminal:
+            from .presentation import branch_listing
+
+            if lines:
+                await stdout.send(branch_listing(lines))
+        else:
+            for line in lines:
+                await stdout.send(line)
     else:
         _run(ctx, "branch_create", name)
 
@@ -424,6 +451,100 @@ async def branch(name: str | None = None, *, ctx: GitContext, stdout: GitOutput)
 async def switch(target: str, *, ctx: GitContext):
     """Switch to an existing branch."""
     _run(ctx, "switch", target)
+
+
+def _checkout(repo, target, *, new_branch, detach):
+    from dulwich import porcelain
+    from dulwich.diff_tree import tree_changes
+    from dulwich.objectspec import parse_commit, parse_object
+    from dulwich.refs import HEADREF, LOCAL_BRANCH_PREFIX, Ref, check_ref_format
+
+    branch_ref = None
+    if new_branch is not None:
+        branch_ref = Ref(LOCAL_BRANCH_PREFIX + os.fsencode(new_branch))
+        if not check_ref_format(branch_ref) or new_branch.startswith("-"):
+            raise ShellError(f"invalid branch name {new_branch!r}")
+        if branch_ref in repo.refs:
+            raise ShellError(f"branch {new_branch!r} already exists")
+
+    try:
+        head = parse_commit(repo, HEADREF)
+    except KeyError:
+        head = None
+    if target is None and branch_ref is not None and head is None:
+        repo.refs.set_symbolic_ref(HEADREF, branch_ref)
+        return
+
+    target = target if target is not None else "HEAD"
+    local_ref = Ref(LOCAL_BRANCH_PREFIX + os.fsencode(target))
+    if local_ref in repo.refs:
+        target = os.fsdecode(local_ref)
+    try:
+        commit = parse_commit(repo, target)
+    except KeyError:
+        try:
+            commit = parse_commit(repo, parse_object(repo, target).id)
+        except KeyError:
+            raise ShellError(f"could not resolve {target!r}") from None
+        target = commit
+
+    if head is not None and head.tree == commit.tree:
+        # A ref-only checkout can keep the index and local edits as they are.
+        if new_branch is not None:
+            porcelain.branch_create(
+                repo,
+                new_branch,
+                objectish=target if isinstance(target, str) else commit.id,
+            )
+            repo.refs.set_symbolic_ref(HEADREF, branch_ref)
+        elif not detach and target == "HEAD":
+            return
+        elif (
+            not detach
+            and isinstance(target, str)
+            and target.startswith(os.fsdecode(LOCAL_BRANCH_PREFIX))
+        ):
+            repo.refs.set_symbolic_ref(HEADREF, Ref(os.fsencode(target)))
+        else:
+            porcelain.update_head(repo, commit.id, detached=True)
+        return
+
+    # Dulwich's tree update can overwrite an untracked file at an added path.
+    index = repo.open_index()
+    root = Path(repo.path)
+    for change in tree_changes(
+        repo.object_store, head.tree if head else None, commit.tree
+    ):
+        if change.old is not None or change.new is None:
+            continue
+        path = Path(os.fsdecode(change.new.path))
+        for relative_path in (path, *path.parents[:-1]):
+            candidate = root / relative_path
+            relative = os.fsencode(relative_path.as_posix())
+            if relative not in index and (
+                candidate.is_symlink() or candidate.is_file()
+            ):
+                raise ShellError(
+                    f"untracked file {os.fsdecode(relative)!r} would be overwritten"
+                )
+
+    porcelain.checkout(repo, commit if detach else target, new_branch=new_branch)
+
+
+@_app.command(name="checkout")
+async def checkout(
+    target: str | None = None,
+    *,
+    new_branch: Annotated[str | None, Parameter(name="-b")] = None,
+    detach: bool = False,
+    ctx: GitContext,
+):
+    """Check out a branch, tag, or commit, or create a branch with -b."""
+    if new_branch is not None and detach:
+        raise ShellError("cannot combine -b and --detach")
+    if target is None and new_branch is None and not detach:
+        raise ShellError("specify a branch, tag, or commit")
+    _run(ctx, _checkout, target, new_branch=new_branch, detach=detach)
 
 
 _remote_app = App(name="remote", help="Manage remote repositories.", version_flags=())

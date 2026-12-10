@@ -3,6 +3,7 @@
 from .engine import (
     Command,
     Context,
+    DiffOutput,
     EditRequest,
     Event,
     Job,
@@ -17,6 +18,7 @@ from .filesystem import FileHandle, FileSystem, LocalFileSystem, MemoryFileSyste
 __all__ = [
     "Command",
     "Context",
+    "DiffOutput",
     "EditRequest",
     "Event",
     "FileHandle",
