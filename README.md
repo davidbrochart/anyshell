@@ -55,6 +55,13 @@ Use `git checkout BRANCH` to switch branches, `git checkout -b NAME [START]`
 to create and switch to a branch, or `git checkout --detach [REVISION]` to
 detach HEAD. Checking out a tag or commit also detaches HEAD. Use
 `git restore PATH` to restore files from the index.
+
+Use `git merge REVISION` to integrate another branch or commit, or
+`git merge --ff-only REVISION` to require a fast-forward. Use
+`git rebase UPSTREAM` to replay the current branch's linear commits onto
+another revision. A rebase conflict reports the affected paths and leaves
+the branch and working tree as they were.
+
 The browser demo stores repositories on Pyodide's virtual filesystem and
 commits skip shell hooks there.
 

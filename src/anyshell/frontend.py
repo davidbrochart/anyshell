@@ -26,7 +26,7 @@ from .editor import FileEditor
 from .engine import DiffOutput, Event, Session, ShellError, is_complete
 from .log import SelectableLog
 from .pager import Pager
-from .presentation import format_value
+from .presentation import command_echo, format_value
 from .scripting import continuation_indent
 
 
@@ -132,8 +132,16 @@ class CommandInput(TextArea):
     def cursor_position(self, value: int) -> None:
         self.move_cursor(self.document.get_location_from_index(value))
 
+    @property
+    def expands_in_scrollback(self) -> bool:
+        return (
+            self.shell.prompt_position == "inline" and self.wrapped_document.height > 1
+        )
+
     def resize_editor(self) -> None:
-        height = max(1, min(8, self.wrapped_document.height))
+        height = max(1, self.wrapped_document.height)
+        if self.shell.prompt_position == "bottom":
+            height = min(8, height)
         self.styles.height = height
         if self.parent is not None:
             self.parent.styles.height = height + (
@@ -150,6 +158,12 @@ class CommandInput(TextArea):
 
     def on_resize(self) -> None:
         self.call_after_refresh(self.resize_editor)
+        if self.expands_in_scrollback and self.has_focus:
+            # The first scroll request can run before the resized editor
+            # contributes to the viewport's scroll range.
+            shell = self.shell
+            if shell.query_one(ShellScroll)._follow_prompt:
+                shell._request_prompt_scroll()
 
     def render_lines(self, crop):
         if self.has_focus:
@@ -559,6 +573,21 @@ class Shell(Vertical, can_focus=True):
             else:
                 if self.prompt_position == "inline":
                     viewport = self.query_one(ShellScroll)
+                    editor = self.query_one(CommandInput)
+                    if editor.expands_in_scrollback:
+                        viewport.anchor(False)
+                        region = viewport.scrollable_content_region
+                        if region.height:
+                            cursor_y = editor.cursor_screen_offset.y
+                            visible_y = max(region.y, min(cursor_y, region.bottom - 1))
+                            viewport.scroll_to(
+                                y=viewport.scroll_y + cursor_y - visible_y,
+                                animate=False,
+                                force=True,
+                                immediate=True,
+                            )
+                        self.call_after_refresh(self._position_prompt_cursor)
+                        return
                     viewport.anchor(
                         viewport.transcript_rows() + 1
                         > viewport.scrollable_content_region.height
@@ -609,6 +638,12 @@ class Shell(Vertical, can_focus=True):
                 self.dismiss_completion()
             self._request_prompt_scroll()
 
+    @on(TextArea.SelectionChanged)
+    def input_selection_changed(self, event: TextArea.SelectionChanged) -> None:
+        editor = event.text_area
+        if isinstance(editor, CommandInput) and editor.expands_in_scrollback:
+            self._request_prompt_scroll()
+
     def on_resize(self) -> None:
         if not self.is_attached or self._pruning:
             return
@@ -656,8 +691,14 @@ class Shell(Vertical, can_focus=True):
         source = event.value
         event.input.value = ""
         prefix = f"{self.session.cwd} ❯ "
-        displayed_source = source.replace("\n", "\n" + " " * cell_len(prefix))
-        self._transcript().write(Text(prefix + displayed_source, style="bold cyan"))
+        transcript = self._transcript()
+        if source.lstrip().startswith("?"):
+            transcript.write(Text(prefix + "?", style="bold cyan"))
+            question = source.lstrip()[1:].strip()
+            if question:
+                transcript.write(Markdown(question))
+        else:
+            transcript.write(command_echo(prefix, source, self.session))
         self.run_worker(
             self._execute(source), name="shell-command", exit_on_error=False
         )

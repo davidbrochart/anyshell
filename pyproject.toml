@@ -11,7 +11,7 @@ dependencies = [
     "anyio>=4.11,<5",
     "anytext>=9.6.0,<10",
     "cyclopts>=5.4,<6",
-    "dulwich>=1.2.21,<2",
+    "dulwich[merge]>=1.2.21,<2",
 ]
 
 [project.optional-dependencies]

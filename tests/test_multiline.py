@@ -7,7 +7,8 @@ from rich.cells import cell_len
 
 from anyshell import MemoryFileSystem, Session, ShellError
 from anyshell.engine import is_complete, parse_commands
-from anyshell.frontend import CommandInput, Shell, ShellApp, Transcript
+from anyshell.frontend import CommandInput, Shell, ShellApp, ShellScroll, Transcript
+from anyshell.presentation import command_echo
 
 
 async def execute(session, source):
@@ -18,6 +19,21 @@ async def execute(session, source):
 
     result = await session.execute(source, emit)
     return result, [event.value for event in events if event.kind == "output"]
+
+
+def test_command_echo_highlights_mixed_python_and_shell():
+    session = Session(MemoryFileSystem())
+    prefix = "/ ❯ "
+    source = "if True:\n    git log --oneline | head -n 2\n    print('done')"
+    text = command_echo(prefix, source, session)
+    padding = " " * cell_len(prefix)
+    assert text.plain == prefix + source.replace("\n", "\n" + padding)
+    styles = {text.plain[span.start : span.end]: span.style for span in text.spans}
+    assert styles["if"] != styles["git"]
+    assert styles["git"] == styles["head"] == "bold cyan"
+    assert styles["log"] == "bold green"
+    assert styles["--oneline"] == styles["-n"] == "magenta"
+    assert styles["|"] == "bold yellow"
 
 
 def test_multiline_parser_and_completeness():
@@ -247,18 +263,47 @@ async def test_growing_editor_does_not_paint_scrollbar(monkeypatch, prompt_posit
         await pilot.pause()
         assert not scrollbar_frames
 
-        # Hiding the scrollbar must still allow cursor navigation beyond the
-        # editor's eight visible rows.
+        # Both layouts must allow cursor navigation through the entire draft.
         for _ in range(10):
             await pilot.press("shift+enter")
         await pilot.pause()
-        assert editor.size.height == 8
-        assert editor.scroll_y > 0
+        assert editor.size.height == (12 if prompt_position == "inline" else 8)
+        assert (editor.scroll_y > 0) == (prompt_position == "bottom")
         await pilot.press(*(["up"] * 11))
         await pilot.pause()
         assert editor.cursor_location[0] == 0
         assert editor.scroll_y == 0
         assert not scrollbar_frames
+
+
+@pytest.mark.parametrize("line", ["? draft line", "echo draft line"])
+async def test_inline_multiline_draft_scrolls_with_shell(line):
+    app = ShellApp(prompt_position="inline")
+    async with app.run_test(size=(60, 16)) as pilot:
+        editor = app.query_one(CommandInput)
+        viewport = app.query_one(ShellScroll)
+
+        async def wait_for_cursor(row):
+            with anyio.fail_after(5):
+                while True:
+                    region = viewport.scrollable_content_region
+                    if (
+                        editor.size.height == 22
+                        and editor.cursor_location[0] == row
+                        and region.y <= editor.cursor_screen_offset.y < region.bottom
+                        and (row == 0 or viewport.scroll_y > 0)
+                    ):
+                        return
+                    await pilot.pause()
+
+        editor.value = "\n".join([line] * 22)
+        await wait_for_cursor(21)
+        assert editor.scroll_y == 0
+
+        for key, row in (("up", 0), ("down", 21)):
+            await pilot.press(*([key] * 21))
+            await wait_for_cursor(row)
+            assert editor.scroll_y == 0
 
 
 @pytest.mark.parametrize("prompt_position", ["inline", "bottom"])

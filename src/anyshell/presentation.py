@@ -1,10 +1,78 @@
 """Human-readable output formatting, separate from pipeline values."""
 
+import re
+import shlex
 from datetime import datetime, timezone
+
+from rich.syntax import Syntax
+from rich.text import Text
 
 from .commands import render
 
 LONG_FILE_HEADERS = ("Type", "Bytes", "Modified (UTC)", "Name")
+
+_SHELL_TOKEN = re.compile(
+    r"""[|<>]+|(?:\\[\s\S]|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|[^\s|<>'"\\])+"""
+)
+
+
+def _highlight_shell(source, commands) -> Text:
+    text = Text(source)
+    command = None
+    arguments = []
+    at_head = True
+    for match in _SHELL_TOKEN.finditer(source):
+        token = match[0]
+        if token.startswith(("|", "<", ">")):
+            text.stylize("bold yellow", *match.span())
+            if token.startswith("|"):
+                command = None
+                arguments.clear()
+                at_head = True
+            continue
+        if at_head:
+            if token == "!":
+                text.stylize("bold yellow", *match.span())
+                continue
+            text.stylize("bold cyan", *match.span())
+            command = commands.get(token)
+            at_head = False
+        elif token.startswith("-") and token != "-":
+            text.stylize(
+                "magenta", match.start(), match.start() + len(token.split("=")[0])
+            )
+        elif command is not None:
+            words = shlex.split(token)
+            if len(words) == 1 and words[0] in command.subcommand_names(arguments):
+                text.stylize("bold green", *match.span())
+                arguments.append(words[0])
+            else:
+                command = None
+    return text
+
+
+def command_echo(prefix: str, source: str, session) -> Text:
+    """Render the submitted source with the prompt aligned on each line."""
+    from rich.cells import cell_len
+
+    python = Syntax("", "python", theme="ansi_dark", tab_size=0)
+
+    def highlight_python(code: str) -> Text:
+        highlighted = python.highlight(code)[: len(code)]
+        return highlighted if highlighted.plain == code else Text(code)
+
+    code = Text()
+    start = 0
+    for left, right in session.shell_spans(source):
+        code.append(highlight_python(source[start:left]))
+        code.append(_highlight_shell(source[left:right], session.commands))
+        start = right
+    code.append(highlight_python(source[start:]))
+
+    echo = Text.assemble((prefix, "bold cyan"), code)
+    lines = echo.split("\n", allow_blank=True)
+    padding = " " * cell_len(prefix)
+    return Text("\n").join([lines[0], *(Text(padding) + line for line in lines[1:])])
 
 
 def branch_listing(lines):

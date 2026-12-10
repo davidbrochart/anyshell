@@ -53,7 +53,9 @@ async def test_inline_chat_keeps_a_conversation_per_pane():
     assert ["first's (draft", "second"] in closed
 
 
-@pytest.mark.parametrize("question", ["?hello", "?hello\nworld"])
+@pytest.mark.parametrize(
+    "question", ["?**Question**", "? **Question**\n\n```\nexample\n```"]
+)
 async def test_inline_chat_renders_markdown_before_reply_finishes(question):
     next_chunk = anyio.Event()
     finish = anyio.Event()
@@ -87,6 +89,10 @@ async def test_inline_chat_renders_markdown_before_reply_finishes(question):
         await wait_until(
             lambda: pane._chat_preview is not None and "Hello" in preview_text()
         )
+        transcript = "\n".join(line.text for line in pane.query_one(Transcript).lines)
+        assert "Question" in transcript and "**Question**" not in transcript
+        if "example" in question:
+            assert "example" in transcript and "```" not in transcript
         assert "**" not in preview_text()
         next_chunk.set()
         await wait_until(lambda: "Hello world" in preview_text())
