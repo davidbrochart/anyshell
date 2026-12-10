@@ -739,9 +739,16 @@ async def test_git_diff_opens_anytext_view_and_switches_files(tmp_path, monkeypa
         view = app.query_one(GitDiffView)
         diff = view.query_one(widgets.DiffView)
         ask = view.query_one("#git-diff-chat", widgets.Button)
-        await pilot.pause()
+
+        def diff_text_is_selectable():
+            origin = diff._modified.content_region.offset
+            widget, offset = app.screen.get_widget_and_offset_at(origin.x + 4, origin.y)
+            return widget is diff._modified and offset is not None
+
+        await wait_for(diff_text_is_selectable)
         await pilot.mouse_down(diff._modified, offset=(4, 0))
         await pilot.hover(diff._modified, offset=(4, 1))
+        await wait_for(lambda: app.screen.get_selected_text() == "ter-a\nsha")
         await pilot.mouse_up(diff._modified, offset=(4, 1))
         await wait_for(lambda: view._selected_text is not None)
         assert str(ask.label) == "Ask Tau"

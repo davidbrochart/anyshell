@@ -296,6 +296,7 @@ async def test_editor_orders_typing_save_and_close_without_quitting_app():
     async with app.run_test() as pilot:
         editor = await start_editor(app, pilot, "edit test.txt")
         area = editor.query_one(TextArea)
+        await wait_until(lambda: area.has_focus)
         for char in "saved":
             area.post_message(events.Key(char, char))
         area.post_message(events.Key("ctrl+s", None))

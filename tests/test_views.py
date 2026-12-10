@@ -137,14 +137,25 @@ async def test_host_footer_keeps_host_shortcuts_when_view_has_its_own(view_foote
         editor.value = "demo"
         await pilot.press("enter")
         await wait_for(lambda: bool(app.query(FooteredView)))
-        await pilot.pause()
         global_footer = app.query_one(ShellFooter)
-        assert global_footer.display
-        keys = {key.key for key in global_footer.query(FooterKey)}
-        assert "alt+v" in keys
-        assert ("q" in keys) == (not view_footer)
+
+        def host_shortcuts_rendered():
+            keys = {key.key for key in global_footer.query(FooterKey)}
+            return (
+                global_footer.display
+                and "alt+v" in keys
+                and ("q" in keys) != view_footer
+            )
+
+        await wait_for(host_shortcuts_rendered)
         if view_footer:
             local_footer = app.query_one(FooteredView).query_one(Footer)
+            await wait_for(
+                lambda: (
+                    local_footer.display
+                    and any(key.key == "q" for key in local_footer.query(FooterKey))
+                )
+            )
             assert local_footer.display
             assert "q" in {key.key for key in local_footer.query(FooterKey)}
         await pilot.press("q")
