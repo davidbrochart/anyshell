@@ -223,7 +223,9 @@ class GitDiffView(Vertical, can_focus=True):
             )
             if self._chat:
                 yield Button("Ask Tau", id="git-diff-chat")
-            yield Button("Terminal", id="git-diff-terminal-toggle")
+            terminal_toggle = Button("Terminal", id="git-diff-terminal-toggle")
+            terminal_toggle.active_effect_duration = 0
+            yield terminal_toggle
             yield Button("Close", id="git-diff-close")
         with HorizontalScroll(id="git-diff-controls"):
             yield Input(placeholder="Find in diff", id="git-diff-search")

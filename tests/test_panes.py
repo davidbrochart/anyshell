@@ -127,6 +127,7 @@ async def test_chat_diff_widget_stays_between_transcript_segments(prompt_positio
         assert widget.border_title == "/notes.txt"
         assert widget.region.height == 3  # One side-by-side row and two border rows.
         assert isinstance(before, Transcript) and isinstance(after, Transcript)
+        await wait_until(lambda: bool(before.lines and after.lines))
         assert "Before the edit" in before.lines[-1].text
         assert "After the edit" in after.lines[-1].text
         assert before.region.bottom <= widget.region.y < after.region.y
