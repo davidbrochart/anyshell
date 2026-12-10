@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Require Anytext 9.6.0 for text selection in Git diffs. The optional `tau`
+  extra installs AnyTau 0.5.0 or newer for inline chat on Python 3.12 and later.
+
 ## 0.8.0 — 2026-12-04
 
 - Add `git restore` for restoring working files and `git restore --staged`

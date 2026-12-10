@@ -20,6 +20,26 @@ async def execute(session, source):
     return result, [e.value for e in events if e.kind == "output"], events
 
 
+async def test_history_lists_numbered_session_entries():
+    session = Session()
+    session.history.extend(["echo previous", "? question\nwith context"])
+
+    async with session.background():
+        result, output, _ = await execute(session, "history | cat")
+        assert result.status == 0
+        assert output == [
+            "    1  echo previous",
+            "    2  ? question\nwith context",
+            "    3  history | cat",
+        ]
+        result, output, _ = await execute(session, "history 2")
+        assert result.status == 0
+        assert output == ["    3  history | cat", "    4  history 2"]
+        result, output, _ = await execute(session, "history 0")
+        assert result.status == 0
+        assert output == []
+
+
 async def test_external_commands_use_session_directory_and_pipeline(
     tmp_path, monkeypatch
 ):
@@ -148,7 +168,9 @@ async def test_standalone_external_command_uses_pane_terminal(
             assert history.display and history.region.height > 0
             assert pane.parent is viewport
             above_pane = app.screen._compositor.render_strips()[: pane.region.y]
-            assert any("prior-history" in strip.text for strip in above_pane)
+            while not any("prior-history" in strip.text for strip in above_pane):
+                await anyio.sleep(0.01)
+                above_pane = app.screen._compositor.render_strips()[: pane.region.y]
             assert all("oldest-history" not in strip.text for strip in above_pane)
             await pilot.press("y", "enter")
             while history.display or "full screen" not in pane.terminal.text():
@@ -300,6 +322,37 @@ async def test_text_and_structured_pipelines(filesystem):
     assert values == ["notes.txt"]
     _, values, _ = await execute(session, "cat notes.txt | count")
     assert values == [3]
+
+
+async def test_rg_searches_files_and_stdin(filesystem):
+    filesystem.write_text("/.gitignore", "*.skip\n")
+    filesystem.write_text("/docs/ignored.skip", "HELLO\n")
+    filesystem.write_text("/docs/.hidden", "HELLO\n")
+    session = Session(filesystem)
+
+    result, values, _ = await execute(session, "rg -i -n HELLO")
+    assert result.status == 0
+    assert values == ["docs/hello.txt:1:hello"]
+
+    result, values, _ = await execute(session, "rg --hidden --no-ignore -i hello docs")
+    assert result.status == 0
+    assert values == [
+        "docs/.hidden:HELLO",
+        "docs/hello.txt:hello",
+        "docs/ignored.skip:HELLO",
+    ]
+
+    result, values, _ = await execute(session, "echo 'a.b' | rg -F -n 'a.b'")
+    assert result.status == 0
+    assert values == ["1:a.b"]
+
+    result, values, _ = await execute(session, "rg '^a' < notes.txt")
+    assert result.status == 0
+    assert values == ["apple", "apricot"]
+
+    result, values, _ = await execute(session, "echo missing | rg hello")
+    assert result.status == 1
+    assert values == []
 
 
 async def test_navigation_and_mutation(filesystem):

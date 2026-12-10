@@ -140,6 +140,8 @@ class ShellWorkspace(Widget):
             target = pane.query_one(Pager)
         elif pane._active_view is not None and pane._active_view.can_focus:
             target = pane._active_view
+        elif pane._git_diff is not None and not pane._git_diff.terminal_visible:
+            target = pane._git_diff.query_one("#git-diff-file")
         elif pane._busy and pane.prompt_position == "inline":
             target = pane.query_one(RunningCursor)
         else:
@@ -155,6 +157,7 @@ class ShellWorkspace(Widget):
         )
         session.cwd = original.session.cwd
         session.commands = original.session.commands.copy()
+        session.chat_factory = original.session.chat_factory
         new = Shell(session, prompt_position=self.prompt_position, focus_on_mount=False)
         first, second = Vertical(), Vertical()
         split = SplitPane(

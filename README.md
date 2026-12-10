@@ -50,6 +50,11 @@ uv run anyshell -c 'cd my-repo; git status'
 shows their options. Repository discovery starts at the session's current
 directory and stops at the workspace root. Commands such as `git status`
 and `git ls-files` emit text that can feed pipelines and redirections.
+
+Use `git checkout BRANCH` to switch branches, `git checkout -b NAME [START]`
+to create and switch to a branch, or `git checkout --detach [REVISION]` to
+detach HEAD. Checking out a tag or commit also detaches HEAD. Use
+`git restore PATH` to restore files from the index.
 The browser demo stores repositories on Pyodide's virtual filesystem and
 commits skip shell hooks there.
 
@@ -58,6 +63,19 @@ and unified or side-by-side views.
 Use **Wrap lines** and **Show markers** to adjust the display. Files without a
 renderable text patch show their raw patch. Pipelines and redirects still get
 plain patch text.
+
+With inline Tau chat available, click a line number in a text diff to select
+the whole line, or Shift-click another number on the same side to select a
+range. Choose **Ask Tau** to open the pane's terminal on the right with a `?`
+draft containing the workspace path, line numbers, and their Git source.
+Add your question and press Enter to send it while the diff stays open.
+Choose **Ask Tau** without a selection to ask about the current file.
+
+Use **Terminal** next to the file picker to show or hide the terminal and drag the
+divider to resize it. **Close** returns the terminal to the full pane.
+
+Drag over part of the diff before choosing **Ask Tau** to include the selected
+text and its line references in the draft.
 
 Use `git remote -v` to see fetch and push URLs, `git remote add NAME URL` to
 configure a remote, and `git remote set-url NAME URL` to update it.
@@ -114,6 +132,16 @@ Plugin commands can use `ctx.open_view()` to mount a widget in the active pane.
 Use `ctx.shell_session` for operations that run after the command returns,
 and `LocalFileSystem.native_path()` to resolve a workspace path for a native API.
 
+On Python 3.12 or newer, run `uv run --extra tau anyshell` to enable the AnyTau
+plugin. Start a line with `?` to chat with Tau in
+the current pane. Both `?what changed?` and `? what changed?` work. Follow-up
+questions keep their context across regular shell commands, and each pane
+has its own conversation. Tau uses its configured default provider unless
+you select one with a command such as `tau --provider ovh`. Changing providers
+starts a fresh conversation. Run `tau` with no arguments to see the current
+provider. From inline chat, Tau can run registered AnyShell commands
+such as `git` and `rg`.
+
 The prompt is inline by default: it follows the latest output in a shared scrollback
 area. Typing or completing a command brings it back into view. For a fixed bottom
 editor, run `uv run anyshell --prompt-position bottom` or construct
@@ -159,6 +187,9 @@ ends the session and cancels its background jobs. Embedded hosts can handle the
 The widget provides a scrollable transcript, Up/Down history, Tab completion for
 command names, options, and unquoted paths, Ctrl+C cancellation, and Ctrl+Q to quit the demo.
 Press Ctrl+L at the prompt to clear the active pane’s transcript.
+Run `history` to list numbered commands and chat prompts for the current pane,
+or `history 10` to show the last ten entries.
+
 Press Ctrl+R to open a history-search popup, like Tab completion. Type to filter
 the current session's history by substring, use Up/Down to select a result, or
 press Ctrl+R again for older matches. Enter or Tab puts the match
@@ -246,6 +277,11 @@ Pipelines still receive numeric byte counts. Use `ls --help` for option help.
 Its pipeline records include `size` and `modified` (Unix seconds); directory size
 is `None`. `ls -a` (`--all`) includes hidden entries, and flags combine as `-la`.
 `grep -i` ignores case and `sort -r` reverses the order.
+`rg PATTERN [PATH...]` searches recursively from the current directory when
+given no paths or piped input. It uses Python regular expressions and supports
+`-i` for case-insensitive matches, `-F` for literal matches, and `-n` for line
+numbers. Recursive searches skip hidden entries and honor ignore files in the
+searched directories. Use `--hidden` and `--no-ignore` to include those entries.
 
 `tail FILE` prints the last 10 lines; `tail -n 20 FILE` changes the count.
 Without filenames (or with `-`), it takes input from a pipe or `< FILE`.
@@ -692,7 +728,7 @@ and the demo runs with threads disabled. Internet access is needed on first load
 
 ## Development
 
-The UI uses Anytext 9.5.0 or newer from PyPI.
+The UI uses Anytext 9.6.0 or newer from PyPI.
 
 ```sh
 uv sync --all-extras

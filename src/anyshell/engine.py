@@ -13,7 +13,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from inspect import BoundArguments, isawaitable
 from io import StringIO
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 import anyio
 from cyclopts import App as ArgumentParser
@@ -39,6 +39,7 @@ class ShellError(Exception):
 class Event:
     kind: Literal[
         "output",
+        "chat_delta",
         "error",
         "clear",
         "cwd",
@@ -50,6 +51,20 @@ class Event:
         "exit",
     ]
     value: Any = None
+
+
+@dataclass(frozen=True)
+class DiffOutput:
+    """A single-file patch for interactive display or plain-text output."""
+
+    patch: str
+    path: str = ""
+
+    def __str__(self) -> str:
+        return self.patch.rstrip("\n")
+
+    def __rich__(self) -> Text:
+        return Text(str(self))
 
 
 @dataclass
@@ -72,6 +87,22 @@ class PageRequest:
 
 
 Emitter = Callable[[Event], Awaitable[None]]
+
+
+class InlineChat(Protocol):
+    """Chat providers can emit text deltas before their final Markdown output."""
+
+    async def prompt(
+        self,
+        session: Session,
+        text: str,
+        emit: Emitter,
+        *,
+        output_width: int,
+        task_group: anyio.abc.TaskGroup,
+    ) -> None: ...
+
+    async def aclose(self) -> None: ...
 
 
 @dataclass
@@ -340,11 +371,14 @@ class Job:
 class _ControlledStream:
     """Pause before consuming input or producing output, including redirections."""
 
-    def __init__(self, stream, context, *, is_terminal=False, allow_pty=False):
+    def __init__(
+        self, stream, context, *, is_terminal=False, allow_pty=False, has_input=False
+    ):
         self.stream = stream
         self.context = context
         self.is_terminal = is_terminal
         self.allow_pty = allow_pty
+        self.has_input = has_input
 
     def __getattr__(self, name):
         return getattr(self.stream, name)
@@ -586,6 +620,7 @@ class _ScriptExit(BaseException):
 
 
 _script_runtime: ContextVar = ContextVar("anyshell_script_runtime")
+_external_commands_disabled = ContextVar("external_commands_disabled", default=False)
 
 
 class _RuntimeProxy:
@@ -698,6 +733,9 @@ class Session:
         self.jobs: dict[int, Job] = {}
         self._next_job_id = 1
         self._job_group = None
+        self.chat_factory: Callable[[], InlineChat] | None = None
+        self._chat: InlineChat | None = None
+        self._chat_scope: anyio.CancelScope | None = None
         self._owner = self
         self._control: Job | None = None
         self._foreground_job: Job | None = None
@@ -716,8 +754,23 @@ class Session:
             try:
                 yield self
             finally:
-                self._job_group = None
-                group.cancel_scope.cancel()
+                try:
+                    if self._chat is not None:
+                        with anyio.CancelScope(shield=True):
+                            await self._chat.aclose()
+                finally:
+                    self._chat = None
+                    self._job_group = None
+                    group.cancel_scope.cancel()
+
+    def get_chat(self) -> InlineChat:
+        """Return the chat for this pane, creating it on first use."""
+        owner = self._owner
+        if owner.chat_factory is None:
+            raise ShellError("no inline chat provider is installed")
+        if owner._chat is None:
+            owner._chat = owner.chat_factory()
+        return owner._chat
 
     async def wait_jobs(self, job_id: int | None = None) -> int:
         jobs = list(self.jobs.values()) if job_id is None else [self.get_job(job_id)]
@@ -876,6 +929,9 @@ class Session:
 
     def cancel(self) -> bool:
         """Cancel the active execution from the same event loop."""
+        if self._owner._chat_scope is not None:
+            self._owner._chat_scope.cancel()
+            return True
         job = self._owner._foreground_job
         if job is not None and job.result is None:
             job.cancel_requested = True
@@ -896,11 +952,13 @@ class Session:
         *,
         output_width: int = 88,
         is_terminal: bool = False,
+        allow_external: bool = True,
     ) -> Result:
         """Execute source, optionally allowing terminal presentation.
 
         Commands see stdout.is_terminal only on the final, unredirected stage
         when is_terminal is true. Assignments always capture raw output.
+        Set allow_external=False to restrict this invocation to registered commands.
         """
         if self.exit_status is not None:
             raise ShellError("this session has exited")
@@ -911,6 +969,11 @@ class Session:
         source = source.strip() if "\n" not in source else source
         if not source.strip():
             return Result(0)
+        if source.lstrip().startswith("?"):
+            return await self._execute_chat(source, emit, output_width=output_width)
+        external_token = _external_commands_disabled.set(
+            _external_commands_disabled.get() or not allow_external
+        )
         self._executing = True
         try:
             if self._job_group is not None:
@@ -945,6 +1008,44 @@ class Session:
             )
         finally:
             self._executing = False
+            _external_commands_disabled.reset(external_token)
+
+    async def _execute_chat(
+        self, source: str, emit: Emitter, *, output_width: int
+    ) -> Result:
+        if self._chat_scope is not None:
+            raise ShellError("a chat prompt is already running")
+        if not self.history or self.history[-1] != source:
+            self.history.append(source)
+        status = 0
+        with anyio.CancelScope() as scope:
+            self._chat_scope = scope
+            try:
+                text = source.lstrip()[1:].strip()
+                if not text:
+                    raise ShellError("enter a message after '?'")
+                chat = self.get_chat()
+                if self._job_group is None:
+                    raise ShellError(
+                        "inline chat requires an active shell background context"
+                    )
+                await chat.prompt(
+                    self,
+                    text,
+                    emit,
+                    output_width=output_width,
+                    task_group=self._job_group,
+                )
+            except Exception as error:
+                status = 1
+                await emit(Event("error", str(error)))
+            finally:
+                self._chat_scope = None
+        if scope.cancel_called:
+            status = 130
+        self.last_status = status
+        await emit(Event("status", status))
+        return Result(status, scope.cancel_called)
 
     async def _execute(
         self, source: str, emit: Emitter, *, output_width: int, is_terminal: bool
@@ -960,7 +1061,7 @@ class Session:
             self._scope = scope
             try:
                 external = None
-                if self.allow_external:
+                if self.allow_external and not _external_commands_disabled.get():
                     from .external import find_executable
 
                     def external(name):
@@ -1018,6 +1119,7 @@ class Session:
 
     def _prepare_pipelines(self, source, output_width, resolve=None):
         pipelines = []
+        allow_external = self.allow_external and not _external_commands_disabled.get()
         parsed = parse_commands(source)
         plans, _ = _scan_jobs(source)
         for stages, (text, background) in zip(parsed, plans):
@@ -1030,7 +1132,7 @@ class Session:
                 part = part.lstrip()
                 force_external = part.startswith("!")
                 if force_external:
-                    if not self.allow_external:
+                    if not allow_external:
                         raise ShellError(
                             "external commands are unavailable in this session"
                         )
@@ -1046,7 +1148,7 @@ class Session:
                 command = None if force_external else self.commands.get(stage[0])
                 if command is not None:
                     invocation = command.prepare(stage[1:], width=output_width)
-                elif self.allow_external:
+                elif allow_external:
                     from .external import ExternalInvocation
 
                     invocation = ExternalInvocation(stage)
@@ -1113,7 +1215,11 @@ class Session:
                         await context.checkpoint()
                         await commands[index].run(
                             context,
-                            _ControlledStream(stdin, context),
+                            _ControlledStream(
+                                stdin,
+                                context,
+                                has_input=index > 0 or stdin is not receive,
+                            ),
                             _ControlledStream(
                                 stdout,
                                 context,
@@ -1163,6 +1269,8 @@ class Session:
     async def complete(self, source: str) -> list[str]:
         """Return whole-line replacements for command names and unquoted paths."""
         await anyio.lowlevel.checkpoint()
+        if source.lstrip().startswith("?"):
+            return []
         commands, _ = _scan_commands(source, keep_empty_last=True)
         segment = commands[-1]
         segment = segment[segment.rfind("|") + 1 :]

@@ -207,7 +207,7 @@ class TerminalPane(Widget, can_focus=True):
         if self._primary_screen and self._shell is not None:
             self._viewport._follow_prompt = True
             self._viewport.show_tail(
-                len(self._transcript.lines) + self._output_rows,
+                self._viewport.transcript_rows() + self._output_rows,
                 self._shell.content_size.height,
             )
 

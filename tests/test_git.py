@@ -5,6 +5,7 @@ from threading import get_ident
 import anyio
 import pytest
 from dulwich import porcelain
+from rich.columns import Columns
 from rich.text import Text
 
 from anyshell import LocalFileSystem, Session
@@ -52,6 +53,47 @@ async def test_git_restore_staged_preserves_worktree(tmp_path, monkeypatch):
     status, events = await run(session, "git restore LICENSE")
     assert status == 0, events
     assert (tmp_path / "sub" / "LICENSE").read_text().splitlines() == ["original"]
+
+
+async def test_git_checkout(tmp_path, monkeypatch):
+    for variable in ("GIT_AUTHOR", "GIT_COMMITTER"):
+        monkeypatch.setenv(f"{variable}_NAME", "AnyShell Test")
+        monkeypatch.setenv(f"{variable}_EMAIL", "test@example.org")
+    session = Session(LocalFileSystem(tmp_path))
+    status, events = await run(
+        session,
+        "git init; git checkout -b base; echo first > file; git add file; "
+        "git commit -m first; git checkout -b work; echo second > file; "
+        "echo tracked > collision; git add file collision; git commit -m second",
+    )
+    assert status == 0, events
+    with porcelain.open_repo_closing(tmp_path) as repo:
+        work = repo.head()
+        assert repo.refs.read_ref(b"HEAD") == b"ref: refs/heads/work"
+
+    status, events = await run(session, "git checkout HEAD~1")
+    assert status == 0, events
+    assert (tmp_path / "file").read_text().splitlines() == ["first"]
+    with porcelain.open_repo_closing(tmp_path) as repo:
+        assert repo.refs.read_ref(b"HEAD") == repo.refs[b"refs/heads/base"]
+
+    (tmp_path / "collision").write_text("untracked\n")
+    status, events = await run(session, "git checkout work")
+    assert status == 1, events
+    assert (tmp_path / "collision").read_text() == "untracked\n"
+    (tmp_path / "collision").unlink()
+
+    status, events = await run(session, "git checkout -b base work")
+    assert status == 1, events
+    assert (tmp_path / "file").read_text().splitlines() == ["first"]
+    status, events = await run(session, "git checkout work")
+    assert status == 0, events
+    assert (tmp_path / "file").read_text().splitlines() == ["second"]
+
+    status, events = await run(session, "git checkout --detach work")
+    assert status == 0, events
+    with porcelain.open_repo_closing(tmp_path) as repo:
+        assert repo.refs.read_ref(b"HEAD") == work
 
 
 async def test_git_uses_session_cwd_and_passes_paths_to_porcelain(tmp_path):
@@ -113,10 +155,12 @@ async def test_git_calls_porcelain_on_the_shell_thread(tmp_path, monkeypatch):
 
     status, events = await run(session, "git branch", is_terminal=True)
     assert status == 0
-    colored = [event.value for event in events if isinstance(event.value, Text)]
-    assert len(colored) == 1
-    assert colored[0].plain == "* work"
-    assert [(span.start, span.end, span.style) for span in colored[0].spans] == [
+    columns = [event.value for event in events if isinstance(event.value, Columns)]
+    assert len(columns) == 1
+    entries = columns[0].renderables
+    assert {"* work", "  other"} <= {entry.plain for entry in entries}
+    current = next(entry for entry in entries if entry.plain == "* work")
+    assert [(span.start, span.end, span.style) for span in current.spans] == [
         (2, 6, "green")
     ]
 
@@ -312,10 +356,24 @@ async def test_git_diff_compares_ancestor_to_working_tree_or_commit(
     )
     assert status == 0, events
 
-    for command, expected in (
-        ("git diff HEAD~1", ["+committed", "+staged", "+unstaged"]),
-        ("git diff --cached HEAD^", ["+committed", "+staged"]),
-        ("git diff HEAD~1 HEAD", ["+committed"]),
+    for command, expected, revisions in (
+        ("git diff", ["+unstaged"], ("Git index", "Git working tree")),
+        ("git diff --staged", ["+staged"], ("Git revision `HEAD`", "Git index")),
+        (
+            "git diff HEAD~1",
+            ["+committed", "+staged", "+unstaged"],
+            ("Git revision `HEAD~1`", "Git working tree"),
+        ),
+        (
+            "git diff --cached HEAD^",
+            ["+committed", "+staged"],
+            ("Git revision `HEAD^`", "Git index"),
+        ),
+        (
+            "git diff HEAD~1 HEAD",
+            ["+committed"],
+            ("Git revision `HEAD~1`", "Git revision `HEAD`"),
+        ),
     ):
         status, events = await run(shell, command)
         assert status == 0, events
@@ -326,6 +384,10 @@ async def test_git_diff_compares_ancestor_to_working_tree_or_commit(
             and event.value.startswith("+")
             and not event.value.startswith("+++")
         ] == expected
+        status, events = await run(shell, command, is_terminal=True)
+        assert status == 0, events
+        (page,) = [event.value for event in events if event.kind == "page"]
+        assert page.view_factory()._revisions == revisions
 
     status, events = await run(shell, "git diff HEAD~99")
     assert status == 1
@@ -480,16 +542,19 @@ async def test_git_diff_opens_anytext_view_and_switches_files(tmp_path, monkeypa
         monkeypatch.setenv(f"{variable}_NAME", "AnyShell Test")
         monkeypatch.setenv(f"{variable}_EMAIL", "test@example.org")
 
-    (tmp_path / "binary.dat").write_bytes(b"\x00before")
+    project = tmp_path / ".project"
+    project.mkdir()
+    (project / "binary.dat").write_bytes(b"\x00before")
     session = Session(LocalFileSystem(tmp_path))
     status, events = await run(
         session,
-        "git init; echo before-a > a.txt; echo before-b > b.txt; "
+        "cd .project; git init; echo before-a > a.txt; echo shared >> a.txt; "
+        "echo before-b > b.txt; "
         "git add .; git commit -m before; "
-        "echo after-a > a.txt; echo after-b > b.txt",
+        "echo after-a > a.txt; echo shared >> a.txt; echo after-b > b.txt",
     )
     assert status == 0, events
-    (tmp_path / "binary.dat").write_bytes(b"\x00after")
+    (project / "binary.dat").write_bytes(b"\x00after")
 
     async def wait_for(predicate):
         with anyio.fail_after(5):
@@ -554,9 +619,150 @@ async def test_git_diff_opens_anytext_view_and_switches_files(tmp_path, monkeypa
         assert second.match_count == 0
 
         view.query_one(widgets.Select).value = 2
-        await wait_for(lambda: bool(view.query(widgets.RichLog)))
+        await wait_for(lambda: bool(view.query("#git-diff-patch RichLog")))
         assert not view.query(widgets.DiffView)
         assert search.disabled and previous.disabled and next_match.disabled
 
         await pilot.press("escape")
         await wait_for(lambda: not app.query(GitDiffView) and prompt.has_focus)
+
+        questions = []
+
+        class Chat:
+            async def prompt(self, session, text, emit, **kwargs):
+                questions.append(text)
+
+            async def aclose(self):
+                pass
+
+        session.chat_factory = Chat
+        prompt.value = "git diff HEAD"
+        await pilot.press("enter")
+        await wait_for(lambda: bool(app.query(widgets.DiffView)))
+        view = app.query_one(GitDiffView)
+        diff = view.query_one(widgets.DiffView)
+        ask = view.query_one("#git-diff-chat", widgets.Button)
+        await pilot.pause()
+        assert not view.terminal_visible
+        toggle = view.query_one("#git-diff-terminal-toggle", widgets.Button)
+        await pilot.click(ask)
+        await wait_for(lambda: view.terminal_visible and prompt.has_focus)
+        assert prompt.value == "? in file `/.project/a.txt`: "
+        assert questions == []
+        await pilot.pause()
+        terminal = view.query_one("#git-diff-terminal")
+        picker = view.query_one("#git-diff-file", widgets.Select)
+        close = view.query_one("#git-diff-close", widgets.Button)
+        assert picker.region.y == ask.region.y == toggle.region.y == close.region.y
+        assert picker.region.right <= ask.region.x < toggle.region.x < close.region.x
+        assert terminal.region.x >= diff.region.right
+        assert close.region.right <= terminal.region.x
+        assert toggle.region.y == terminal.region.y
+        split_toggle_x = toggle.region.x
+        assert await pilot.click(toggle)
+        await wait_for(
+            lambda: not view.terminal_visible and toggle.region.x > split_toggle_x
+        )
+        assert view.query_one(widgets.DiffView) is diff
+        assert await pilot.click(toggle)
+        await wait_for(lambda: view.terminal_visible and prompt.has_focus)
+        assert prompt.value == "? in file `/.project/a.txt`: "
+        await pilot.press("q")
+        assert prompt.value.endswith("q")
+        prompt.value = "echo side panel"
+        await pilot.press("enter")
+        await wait_for(
+            lambda: any(
+                event.kind == "output" and event.value == "side panel"
+                for event in prompt.shell.output
+            )
+        )
+        assert view.query_one(widgets.DiffView) is diff
+        await pilot.click("#git-diff-close")
+        await wait_for(lambda: not app.query(GitDiffView) and prompt.has_focus)
+
+        prompt.value = "git diff HEAD"
+        await pilot.press("enter")
+        await wait_for(lambda: bool(app.query(widgets.DiffView)))
+        view = app.query_one(GitDiffView)
+        diff = view.query_one(widgets.DiffView)
+        ask = view.query_one("#git-diff-chat", widgets.Button)
+        await pilot.pause()
+        await pilot.click(diff._original, offset=(5, 0))
+        assert str(ask.label) == "Ask Tau"
+        view.query_one("#git-diff-markers", widgets.Checkbox).value = True
+        await wait_for(lambda: "+" in diff._modified.render_line(0).text)
+        old_number = diff._original.render_line(0).text.index("1")
+        new_number = diff._modified.render_line(0).text.index("1")
+        body_column = diff._modified.render_line(0).text.index("after-a")
+        await pilot.click(diff._original, offset=(old_number, 0))
+        await wait_for(lambda: view._selection == (0, 1, 1))
+        await pilot.click(diff._modified, offset=(new_number, 0))
+        await wait_for(lambda: view._selection == (1, 1, 1))
+        assert str(ask.label) == "Ask Tau"
+        selection_color = app.screen.get_component_rich_style(
+            "screen--selection"
+        ).bgcolor
+
+        def diff_background(column):
+            cell = diff._modified.render_line(0).crop(column, column + 1)
+            return next(iter(cell)).style.bgcolor
+
+        await wait_for(lambda: diff_background(body_column) == selection_color)
+        assert diff_background(12) != selection_color
+        await pilot.click(diff._modified, offset=(5, 0))
+        await wait_for(lambda: view._selection is None)
+        await wait_for(lambda: diff_background(body_column) != selection_color)
+        await pilot.click(diff._modified, offset=(new_number, 0))
+        await wait_for(lambda: view._selection == (1, 1, 1))
+        next_number = diff._modified.render_line(1).text.index("2")
+        await pilot.click(diff._modified, offset=(next_number, 1), shift=True)
+        await wait_for(lambda: view._selection == (1, 1, 2))
+        assert str(ask.label) == "Ask Tau"
+        await pilot.click(ask)
+        await wait_for(lambda: view.terminal_visible and prompt.has_focus)
+        excerpt = "in file `/.project/a.txt` L1-L2 (Git working tree):\n```\nafter-a\nshared\n```\n"
+        assert prompt.value == f"? {excerpt}"
+        assert questions == []
+        await pilot.press("w", "h", "y", "?")
+        await pilot.press("enter")
+        await wait_for(lambda: bool(questions))
+        assert questions == [f"{excerpt}why?"]
+        assert view.query_one(widgets.DiffView) is diff
+
+        await wait_for(lambda: not prompt.shell._busy)
+        await pilot.click("#git-diff-close")
+        await wait_for(lambda: not app.query(GitDiffView) and prompt.has_focus)
+        prompt.value = "git diff"
+        await pilot.press("enter")
+        await wait_for(lambda: bool(app.query(widgets.DiffView)))
+        view = app.query_one(GitDiffView)
+        diff = view.query_one(widgets.DiffView)
+        ask = view.query_one("#git-diff-chat", widgets.Button)
+
+        def diff_text_is_selectable():
+            origin = diff._modified.content_region.offset
+            widget, offset = app.screen.get_widget_and_offset_at(origin.x + 4, origin.y)
+            return widget is diff._modified and offset is not None
+
+        await wait_for(diff_text_is_selectable)
+        await pilot.mouse_down(diff._modified, offset=(4, 0))
+        await pilot.hover(diff._modified, offset=(4, 1))
+        await wait_for(lambda: app.screen.get_selected_text() == "ter-a\nsha")
+        await pilot.mouse_up(diff._modified, offset=(4, 1))
+        await wait_for(lambda: view._selected_text is not None)
+        assert str(ask.label) == "Ask Tau"
+        selected = app.screen.get_selected_text()
+        assert selected == "ter-a\nsha"
+        await pilot.click(ask)
+        await wait_for(lambda: view.terminal_visible and prompt.has_focus)
+        assert prompt.value == (
+            "? in file `/.project/a.txt` L1-L2 (Git working tree):\n```\nter-a\nsha\n```\n"
+        )
+        assert len(questions) == 1
+        await pilot.press("w", "h", "y", "enter")
+        await wait_for(lambda: len(questions) == 2)
+        assert (
+            questions[-1]
+            == "in file `/.project/a.txt` L1-L2 (Git working tree):\n```\nter-a\nsha\n```\nwhy"
+        )

@@ -85,6 +85,17 @@ async def echo(*words: str, stdout):
     await stdout.send(" ".join(words))
 
 
+@builtin("history", "List this pane's command and chat history.")
+async def history(count: int | None = None, *, ctx: Context, stdout):
+    """Show all entries, or the most recent COUNT entries."""
+    if count is not None and count < 0:
+        raise ShellError("history count must be nonnegative")
+    entries = ctx.shell_session.history
+    start = max(0, len(entries) - count) if count is not None else 0
+    for number, source in enumerate(entries[start:], start + 1):
+        await stdout.send(f"{number:5}  {source}")
+
+
 @builtin("pwd", "Print the session's logical working directory.")
 async def pwd(*, ctx: Context, stdout):
     await stdout.send(ctx.session.cwd)
@@ -386,6 +397,93 @@ async def tail(
             raise error
 
 
+async def _search_paths(
+    ctx,
+    roots,
+    expression,
+    stdout,
+    *,
+    line_numbers=False,
+    rg=False,
+    hidden=True,
+    respect_ignores=False,
+):
+    from dulwich.ignore import IgnoreFilter
+
+    errors = []
+    matched = False
+    for root in roots:
+        path = ctx.resolve(root)
+        directory = ctx.fs.is_dir(path)
+        name = posixpath.normpath(root) if rg else root
+        stack = [(path, name, "directory" if directory else "file", ())]
+        while stack:
+            await ctx.checkpoint()
+            path, name, kind, filters = stack.pop()
+            try:
+                if kind == "directory":
+                    if respect_ignores:
+                        for filename in (".gitignore", ".ignore", ".rgignore"):
+                            try:
+                                contents = ctx.fs.read_text(
+                                    posixpath.join(path, filename)
+                                )
+                            except (
+                                FileNotFoundError,
+                                IsADirectoryError,
+                                UnicodeDecodeError,
+                            ):
+                                continue
+                            filters = (
+                                (path, IgnoreFilter(contents.encode().splitlines())),
+                                *filters,
+                            )
+                    for entry in reversed(ctx.fs.listdir(path)):
+                        child = entry["name"]
+                        child_kind = entry["type"]
+                        if child_kind == "symlink" or (
+                            not hidden and child.startswith(".")
+                        ):
+                            continue
+                        child_path = posixpath.join(path, child)
+                        directory_suffix = "/" if child_kind == "directory" else ""
+                        for base, ignore in filters:
+                            relative = posixpath.relpath(child_path, base)
+                            ignored = ignore.is_ignored(relative + directory_suffix)
+                            if ignored is not None:
+                                break
+                        else:
+                            ignored = False
+                        if not ignored:
+                            child_name = (
+                                child
+                                if rg and name == "."
+                                else posixpath.join(name, child)
+                            )
+                            stack.append((child_path, child_name, child_kind, filters))
+                    continue
+                for number, line in enumerate(ctx.fs.read_lines(path), 1):
+                    if rg and "\0" in line:
+                        break
+                    if expression.search(line):
+                        matched = True
+                        prefix = f"{name}:" if directory or len(roots) > 1 else ""
+                        if line_numbers:
+                            prefix += f"{number}:"
+                        await stdout.send(prefix + line)
+                    else:
+                        await ctx.checkpoint()
+            except UnicodeDecodeError:
+                continue
+            except OSError as error:
+                errors.append(
+                    f"{name!r}: {format_filesystem_error(error, ctx.fs, include_path=False)}"
+                )
+    if errors:
+        raise ShellError("; ".join(errors))
+    return matched
+
+
 @builtin("grep", "Filter input or file lines using a Python regular expression.")
 async def grep(
     pattern: str,
@@ -403,44 +501,7 @@ async def grep(
 ):
     expression = re.compile(pattern, re.IGNORECASE if ignore_case else 0)
     if recursive:
-        roots = files or (".",)
-        errors = []
-        for root in roots:
-            path = ctx.resolve(root)
-            directory = ctx.fs.is_dir(path)
-            stack = [(path, root, "directory" if directory else "file")]
-            while stack:
-                await ctx.checkpoint()
-                path, name, kind = stack.pop()
-                try:
-                    if kind == "directory":
-                        stack.extend(
-                            (
-                                posixpath.join(path, entry["name"]),
-                                posixpath.join(name, entry["name"]),
-                                entry["type"],
-                            )
-                            for entry in reversed(ctx.fs.listdir(path))
-                            if entry["type"] != "symlink"
-                        )
-                        continue
-                    for line in ctx.fs.read_lines(path):
-                        if expression.search(line):
-                            await stdout.send(
-                                f"{name}:{line}"
-                                if directory or len(roots) > 1
-                                else line
-                            )
-                        else:
-                            await ctx.checkpoint()
-                except UnicodeDecodeError:
-                    continue
-                except OSError as error:
-                    errors.append(
-                        f"{name!r}: {format_filesystem_error(error, ctx.fs, include_path=False)}"
-                    )
-        if errors:
-            raise ShellError("; ".join(errors))
+        await _search_paths(ctx, files or (".",), expression, stdout)
     elif files:
         for name in files:
             for line in ctx.fs.read_lines(ctx.resolve(name)):
@@ -452,6 +513,47 @@ async def grep(
         async for value in stdin:
             if expression.search(render(value)):
                 await stdout.send(value)
+
+
+@builtin("rg", "Search files recursively or search piped input.")
+async def rg(
+    pattern: str,
+    *paths: str,
+    ignore_case: Annotated[bool, Parameter(name=["--ignore-case", "-i"])] = False,
+    fixed_strings: Annotated[bool, Parameter(name=["--fixed-strings", "-F"])] = False,
+    line_number: Annotated[bool, Parameter(name=["--line-number", "-n"])] = False,
+    hidden: bool = False,
+    no_ignore: Annotated[bool, Parameter(name="--no-ignore", negative=())] = False,
+    ctx: Context,
+    stdin,
+    stdout,
+):
+    expression = re.compile(
+        re.escape(pattern) if fixed_strings else pattern,
+        re.IGNORECASE if ignore_case else 0,
+    )
+    matched = False
+    if paths == ("-",) or (not paths and stdin.has_input):
+        number = 0
+        async for value in stdin:
+            number += 1
+            line = render(value)
+            if expression.search(line):
+                matched = True
+                await stdout.send(f"{number}:{line}" if line_number else line)
+    else:
+        matched = await _search_paths(
+            ctx,
+            paths or (".",),
+            expression,
+            stdout,
+            line_numbers=line_number,
+            rg=True,
+            hidden=hidden,
+            respect_ignores=not no_ignore,
+        )
+    if not matched:
+        raise _CommandStatus(1)
 
 
 @builtin("where", "Filter records by a field's text value.")

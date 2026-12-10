@@ -7,6 +7,20 @@ from .commands import render
 LONG_FILE_HEADERS = ("Type", "Bytes", "Modified (UTC)", "Name")
 
 
+def branch_listing(lines):
+    """Build git branch's terminal presentation without changing its output."""
+    from rich.columns import Columns
+    from rich.text import Text
+
+    entries = []
+    for line in lines:
+        entry = Text(line)
+        if line.startswith("* "):
+            entry.stylize("green", 2)
+        entries.append(entry)
+    return Columns(entries, padding=(0, 2))
+
+
 def file_listing(rows, *, long=False, human_readable=False):
     """Build ls's terminal presentation without changing its pipeline records."""
     from rich.columns import Columns
