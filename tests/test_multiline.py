@@ -7,7 +7,7 @@ from rich.cells import cell_len
 
 from anyshell import MemoryFileSystem, Session, ShellError
 from anyshell.engine import is_complete, parse_commands
-from anyshell.frontend import CommandInput, Shell, ShellApp, Transcript
+from anyshell.frontend import CommandInput, Shell, ShellApp, ShellScroll, Transcript
 
 
 async def execute(session, source):
@@ -247,18 +247,38 @@ async def test_growing_editor_does_not_paint_scrollbar(monkeypatch, prompt_posit
         await pilot.pause()
         assert not scrollbar_frames
 
-        # Hiding the scrollbar must still allow cursor navigation beyond the
-        # editor's eight visible rows.
+        # Both layouts must allow cursor navigation through the entire draft.
         for _ in range(10):
             await pilot.press("shift+enter")
         await pilot.pause()
-        assert editor.size.height == 8
-        assert editor.scroll_y > 0
+        assert editor.size.height == (12 if prompt_position == "inline" else 8)
+        assert (editor.scroll_y > 0) == (prompt_position == "bottom")
         await pilot.press(*(["up"] * 11))
         await pilot.pause()
         assert editor.cursor_location[0] == 0
         assert editor.scroll_y == 0
         assert not scrollbar_frames
+
+
+@pytest.mark.parametrize("line", ["? draft line", "echo draft line"])
+async def test_inline_multiline_draft_scrolls_with_shell(line):
+    app = ShellApp(prompt_position="inline")
+    async with app.run_test(size=(60, 16)) as pilot:
+        editor = app.query_one(CommandInput)
+        viewport = app.query_one(ShellScroll)
+        editor.value = "\n".join([line] * 22)
+        await pilot.pause()
+        assert editor.size.height == 22
+        assert editor.scroll_y == 0
+        assert viewport.scroll_y > 0
+
+        for key, row in (("up", 0), ("down", 21)):
+            await pilot.press(*([key] * 21))
+            await pilot.pause()
+            assert editor.cursor_location[0] == row
+            assert editor.scroll_y == 0
+            region = viewport.scrollable_content_region
+            assert region.y <= editor.cursor_screen_offset.y < region.bottom
 
 
 @pytest.mark.parametrize("prompt_position", ["inline", "bottom"])

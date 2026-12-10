@@ -132,8 +132,16 @@ class CommandInput(TextArea):
     def cursor_position(self, value: int) -> None:
         self.move_cursor(self.document.get_location_from_index(value))
 
+    @property
+    def expands_in_scrollback(self) -> bool:
+        return (
+            self.shell.prompt_position == "inline" and self.wrapped_document.height > 1
+        )
+
     def resize_editor(self) -> None:
-        height = max(1, min(8, self.wrapped_document.height))
+        height = max(1, self.wrapped_document.height)
+        if self.shell.prompt_position == "bottom":
+            height = min(8, height)
         self.styles.height = height
         if self.parent is not None:
             self.parent.styles.height = height + (
@@ -559,6 +567,21 @@ class Shell(Vertical, can_focus=True):
             else:
                 if self.prompt_position == "inline":
                     viewport = self.query_one(ShellScroll)
+                    editor = self.query_one(CommandInput)
+                    if editor.expands_in_scrollback:
+                        viewport.anchor(False)
+                        region = viewport.scrollable_content_region
+                        if region.height:
+                            cursor_y = editor.cursor_screen_offset.y
+                            visible_y = max(region.y, min(cursor_y, region.bottom - 1))
+                            viewport.scroll_to(
+                                y=viewport.scroll_y + cursor_y - visible_y,
+                                animate=False,
+                                force=True,
+                                immediate=True,
+                            )
+                        self.call_after_refresh(self._position_prompt_cursor)
+                        return
                     viewport.anchor(
                         viewport.transcript_rows() + 1
                         > viewport.scrollable_content_region.height
@@ -607,6 +630,12 @@ class Shell(Vertical, can_focus=True):
                 and event.text_area.value != self._completion_source
             ):
                 self.dismiss_completion()
+            self._request_prompt_scroll()
+
+    @on(TextArea.SelectionChanged)
+    def input_selection_changed(self, event: TextArea.SelectionChanged) -> None:
+        editor = event.text_area
+        if isinstance(editor, CommandInput) and editor.expands_in_scrollback:
             self._request_prompt_scroll()
 
     def on_resize(self) -> None:
