@@ -916,6 +916,36 @@ class Session:
             if name not in scripting.INTERNAL_NAMES
         }
 
+    def _find_external_command(self, name: str) -> bool:
+        from .external import find_executable
+
+        try:
+            cwd = self.filesystem.native_path(self.cwd)
+        except OSError:
+            return False
+        return find_executable(name, cwd) is not None
+
+    def _compile_script(self, source, *, shell_spans=None):
+        external = None
+        if self.allow_external and not _external_commands_disabled.get():
+            external = self._find_external_command
+        return scripting.compile_script(
+            source,
+            self.commands,
+            self._namespace,
+            external=external,
+            shell_spans=shell_spans,
+        )
+
+    def shell_spans(self, source: str) -> list[tuple[int, int]]:
+        """Return source ranges recognized as shell statements."""
+        spans: list[tuple[int, int]] = []
+        try:
+            self._compile_script(source, shell_spans=spans)
+        except (ValueError, SyntaxError):
+            pass  # Keep the ranges recognized before a syntax error.
+        return spans
+
     def register(self, command: Command) -> None:
         if not command.name or any(
             char.isspace() or char in "|&;" for char in command.name
@@ -1060,20 +1090,7 @@ class Session:
         with anyio.CancelScope() as scope:
             self._scope = scope
             try:
-                external = None
-                if self.allow_external and not _external_commands_disabled.get():
-                    from .external import find_executable
-
-                    def external(name):
-                        try:
-                            cwd = self.filesystem.native_path(self.cwd)
-                        except OSError:
-                            return False
-                        return find_executable(name, cwd) is not None
-
-                script = scripting.compile_script(
-                    source, self.commands, self._namespace, external=external
-                )
+                script = self._compile_script(source)
                 if script.simple:
                     pipelines = self._prepare_pipelines(source, output_width)
                     for commands, text, background in pipelines:

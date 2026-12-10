@@ -8,6 +8,7 @@ from rich.cells import cell_len
 from anyshell import MemoryFileSystem, Session, ShellError
 from anyshell.engine import is_complete, parse_commands
 from anyshell.frontend import CommandInput, Shell, ShellApp, ShellScroll, Transcript
+from anyshell.presentation import command_echo
 
 
 async def execute(session, source):
@@ -18,6 +19,21 @@ async def execute(session, source):
 
     result = await session.execute(source, emit)
     return result, [event.value for event in events if event.kind == "output"]
+
+
+def test_command_echo_highlights_mixed_python_and_shell():
+    session = Session(MemoryFileSystem())
+    prefix = "/ ❯ "
+    source = "if True:\n    git log --oneline | head -n 2\n    print('done')"
+    text = command_echo(prefix, source, session)
+    padding = " " * cell_len(prefix)
+    assert text.plain == prefix + source.replace("\n", "\n" + padding)
+    styles = {text.plain[span.start : span.end]: span.style for span in text.spans}
+    assert styles["if"] != styles["git"]
+    assert styles["git"] == styles["head"] == "bold cyan"
+    assert styles["log"] == "bold green"
+    assert styles["--oneline"] == styles["-n"] == "magenta"
+    assert styles["|"] == "bold yellow"
 
 
 def test_multiline_parser_and_completeness():

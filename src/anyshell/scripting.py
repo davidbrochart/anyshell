@@ -435,6 +435,7 @@ def compile_script(
     variables: Collection[str] = (),
     *,
     external: Callable[[str], bool] | None = None,
+    shell_spans: list[tuple[int, int]] | None = None,
 ) -> Script:
     """Lower shell statements and delegate Python syntax/indentation to Python."""
     prefix = "__anyshell_command_"
@@ -549,6 +550,8 @@ def compile_script(
                 index = end
         if command or capture:
             end = _shell_end(source, body_start)
+            if shell_spans is not None:
+                shell_spans.append((body_start, end))
             text = source[body_start:end]
             background = end < len(source) and source[end] == "&"
             if background:

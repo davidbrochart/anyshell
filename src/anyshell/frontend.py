@@ -26,7 +26,7 @@ from .editor import FileEditor
 from .engine import DiffOutput, Event, Session, ShellError, is_complete
 from .log import SelectableLog
 from .pager import Pager
-from .presentation import format_value
+from .presentation import command_echo, format_value
 from .scripting import continuation_indent
 
 
@@ -692,8 +692,7 @@ class Shell(Vertical, can_focus=True):
             if question:
                 transcript.write(Markdown(question))
         else:
-            displayed_source = source.replace("\n", "\n" + " " * cell_len(prefix))
-            transcript.write(Text(prefix + displayed_source, style="bold cyan"))
+            transcript.write(command_echo(prefix, source, self.session))
         self.run_worker(
             self._execute(source), name="shell-command", exit_on_error=False
         )
