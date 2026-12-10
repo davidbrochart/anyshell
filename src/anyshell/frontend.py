@@ -656,8 +656,15 @@ class Shell(Vertical, can_focus=True):
         source = event.value
         event.input.value = ""
         prefix = f"{self.session.cwd} ❯ "
-        displayed_source = source.replace("\n", "\n" + " " * cell_len(prefix))
-        self._transcript().write(Text(prefix + displayed_source, style="bold cyan"))
+        transcript = self._transcript()
+        if source.lstrip().startswith("?"):
+            transcript.write(Text(prefix + "?", style="bold cyan"))
+            question = source.lstrip()[1:].strip()
+            if question:
+                transcript.write(Markdown(question))
+        else:
+            displayed_source = source.replace("\n", "\n" + " " * cell_len(prefix))
+            transcript.write(Text(prefix + displayed_source, style="bold cyan"))
         self.run_worker(
             self._execute(source), name="shell-command", exit_on_error=False
         )
