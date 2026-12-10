@@ -658,10 +658,13 @@ async def test_git_diff_opens_anytext_view_and_switches_files(tmp_path, monkeypa
         assert terminal.region.x >= diff.region.right
         assert close.region.right <= terminal.region.x
         assert toggle.region.y == terminal.region.y
-        await pilot.click(toggle)
-        await wait_for(lambda: not view.terminal_visible)
+        split_toggle_x = toggle.region.x
+        assert await pilot.click(toggle)
+        await wait_for(
+            lambda: not view.terminal_visible and toggle.region.x > split_toggle_x
+        )
         assert view.query_one(widgets.DiffView) is diff
-        await pilot.click(toggle)
+        assert await pilot.click(toggle)
         await wait_for(lambda: view.terminal_visible and prompt.has_focus)
         assert prompt.value == "? in file `/.project/a.txt`: "
         await pilot.press("q")

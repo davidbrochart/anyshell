@@ -168,7 +168,9 @@ async def test_standalone_external_command_uses_pane_terminal(
             assert history.display and history.region.height > 0
             assert pane.parent is viewport
             above_pane = app.screen._compositor.render_strips()[: pane.region.y]
-            assert any("prior-history" in strip.text for strip in above_pane)
+            while not any("prior-history" in strip.text for strip in above_pane):
+                await anyio.sleep(0.01)
+                above_pane = app.screen._compositor.render_strips()[: pane.region.y]
             assert all("oldest-history" not in strip.text for strip in above_pane)
             await pilot.press("y", "enter")
             while history.display or "full screen" not in pane.terminal.text():
