@@ -282,19 +282,28 @@ async def test_inline_multiline_draft_scrolls_with_shell(line):
     async with app.run_test(size=(60, 16)) as pilot:
         editor = app.query_one(CommandInput)
         viewport = app.query_one(ShellScroll)
+
+        async def wait_for_cursor(row):
+            with anyio.fail_after(5):
+                while True:
+                    region = viewport.scrollable_content_region
+                    if (
+                        editor.size.height == 22
+                        and editor.cursor_location[0] == row
+                        and region.y <= editor.cursor_screen_offset.y < region.bottom
+                        and (row == 0 or viewport.scroll_y > 0)
+                    ):
+                        return
+                    await pilot.pause()
+
         editor.value = "\n".join([line] * 22)
-        await pilot.pause()
-        assert editor.size.height == 22
+        await wait_for_cursor(21)
         assert editor.scroll_y == 0
-        assert viewport.scroll_y > 0
 
         for key, row in (("up", 0), ("down", 21)):
             await pilot.press(*([key] * 21))
-            await pilot.pause()
-            assert editor.cursor_location[0] == row
+            await wait_for_cursor(row)
             assert editor.scroll_y == 0
-            region = viewport.scrollable_content_region
-            assert region.y <= editor.cursor_screen_offset.y < region.bottom
 
 
 @pytest.mark.parametrize("prompt_position", ["inline", "bottom"])

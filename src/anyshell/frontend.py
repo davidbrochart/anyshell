@@ -158,6 +158,12 @@ class CommandInput(TextArea):
 
     def on_resize(self) -> None:
         self.call_after_refresh(self.resize_editor)
+        if self.expands_in_scrollback and self.has_focus:
+            # The first scroll request can run before the resized editor
+            # contributes to the viewport's scroll range.
+            shell = self.shell
+            if shell.query_one(ShellScroll)._follow_prompt:
+                shell._request_prompt_scroll()
 
     def render_lines(self, crop):
         if self.has_focus:
