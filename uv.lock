@@ -38,7 +38,7 @@ dependencies = [
     { name = "anytext" },
     { name = "cyclopts", version = "5.4.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "cyclopts", version = "5.7.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
-    { name = "dulwich" },
+    { name = "dulwich", extra = ["merge"] },
 ]
 
 [package.optional-dependencies]
@@ -66,7 +66,7 @@ requires-dist = [
     { name = "anytau", marker = "python_full_version >= '3.12' and extra == 'tau'", specifier = ">=0.5.0,<1" },
     { name = "anytext", specifier = ">=9.6.0,<10" },
     { name = "cyclopts", specifier = ">=5.4,<6" },
-    { name = "dulwich", specifier = ">=1.2.21,<2" },
+    { name = "dulwich", extras = ["merge"], specifier = ">=1.2.21,<2" },
     { name = "libghostty-py", marker = "(sys_platform == 'darwin' or sys_platform == 'linux') and extra == 'terminal'", specifier = ">=0.1.0" },
     { name = "trio", marker = "extra == 'trio'", specifier = ">=0.31" },
 ]
@@ -349,6 +349,11 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/6d/0e/e44bc7c8619596af498738917bb21f8511d0f928f32cae0c4a2ba01fdebd/dulwich-1.2.21-py3-none-any.whl", hash = "sha256:31a522b9611e8032a43b8fb6941469c24e65ff4f14e0427986c58e90c22e154f", size = 762744, upload-time = "2026-11-05T02:26:58.412Z" },
 ]
 
+[package.optional-dependencies]
+merge = [
+    { name = "merge3" },
+]
+
 [[package]]
 name = "h11"
 version = "0.16.0"
@@ -479,6 +484,15 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/d6/54/cfe61301667036ec958cb99bd3efefba235e65cdeb9c84d24a8293ba1d90/mdurl-0.1.2.tar.gz", hash = "sha256:bb413d29f5eea38f31dd4754dd7377d4465116fb207585f97bf925588687c1ba", size = 8729, upload-time = "2022-08-14T12:40:10.846Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/b3/38/89ba8ad64ae25be8de66a6d463314cf1eb366222074cfda9ee839c56a4b4/mdurl-0.1.2-py3-none-any.whl", hash = "sha256:84008a41e51615a49fc9966191ff91509e3c40b939176e643fd50a5c2196b8f8", size = 9979, upload-time = "2022-08-14T12:40:09.779Z" },
+]
+
+[[package]]
+name = "merge3"
+version = "1.0.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/41/f7/5c8c25a763bf630cc26a466c86bb336ee2ed607e459c6d12dac20a6d3aad/merge3-1.0.0.tar.gz", hash = "sha256:4a8251068cdb2c1aba76d31ae6aff5e6a47c79a1ee1071d5a58f37bf09f2a790", size = 15921, upload-time = "2026-10-25T14:54:25.707Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/48/8b/ab9ef4b4bc3dfd8a8840c92bf7d33cd27438eae15b7cd57c596166df45a0/merge3-1.0.0-py3-none-any.whl", hash = "sha256:d7bf07e4193f02540656958227dd015f0df5fd4b91819c7d3ef2334dbe7c4b33", size = 16438, upload-time = "2026-10-25T14:54:24.268Z" },
 ]
 
 [[package]]

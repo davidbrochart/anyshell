@@ -96,6 +96,86 @@ async def test_git_checkout(tmp_path, monkeypatch):
         assert repo.refs.read_ref(b"HEAD") == work
 
 
+@pytest.mark.parametrize("operation", ["merge", "rebase"])
+@pytest.mark.parametrize("conflict", [False, True])
+async def test_git_integrates_diverged_branches(
+    tmp_path, monkeypatch, operation, conflict
+):
+    for variable in ("GIT_AUTHOR", "GIT_COMMITTER"):
+        monkeypatch.setenv(f"{variable}_NAME", "AnyShell Test")
+        monkeypatch.setenv(f"{variable}_EMAIL", "test@example.org")
+    session = Session(LocalFileSystem(tmp_path))
+    path = "shared" if conflict else "work"
+    status, events = await run(
+        session,
+        "git init; git checkout -b base; echo initial > shared; git add shared; "
+        "git commit -m initial; git checkout -b work; "
+        f"echo work > {path}; git add {path}; git commit -m work; "
+        "git checkout base; echo base > shared; git add shared; git commit -m base; "
+        "git checkout work",
+    )
+    assert status == 0, events
+    with porcelain.open_repo_closing(tmp_path) as repo:
+        work = repo.head()
+        base = repo.refs[b"refs/heads/base"]
+
+    status, events = await run(session, f"git {operation} base")
+    with porcelain.open_repo_closing(tmp_path) as repo:
+        assert repo.refs.read_ref(b"HEAD") == b"ref: refs/heads/work"
+        if conflict:
+            assert status == 1, events
+            assert any(
+                event.kind == "error" and "shared" in event.value for event in events
+            ), events
+            assert repo.head() == work
+            if operation == "merge":
+                assert (tmp_path / ".git" / "MERGE_HEAD").exists()
+            else:
+                assert (tmp_path / "shared").read_text().strip() == "work"
+        else:
+            assert status == 0, events
+            expected_parents = [work, base] if operation == "merge" else [base]
+            assert repo[repo.head()].parents == expected_parents
+            assert (tmp_path / "shared").read_text().strip() == "base"
+            assert (tmp_path / "work").read_text().strip() == "work"
+            state = porcelain.status(repo)
+            assert not any(state.staged.values()) and not state.unstaged
+    if conflict and operation == "merge":
+        status, events = await run(
+            session, "echo resolved > shared; git add shared; git commit -m resolved"
+        )
+        assert status == 0, events
+        with porcelain.open_repo_closing(tmp_path) as repo:
+            assert repo[repo.head()].parents == [work, base]
+            assert not (tmp_path / ".git" / "MERGE_HEAD").exists()
+
+
+@pytest.mark.parametrize("operation", ["merge --ff-only", "rebase"])
+async def test_git_integration_preserves_untracked_files(
+    tmp_path, monkeypatch, operation
+):
+    for variable in ("GIT_AUTHOR", "GIT_COMMITTER"):
+        monkeypatch.setenv(f"{variable}_NAME", "AnyShell Test")
+        monkeypatch.setenv(f"{variable}_EMAIL", "test@example.org")
+    session = Session(LocalFileSystem(tmp_path))
+    status, events = await run(
+        session,
+        "git init; git checkout -b base; echo initial > tracked; git add tracked; "
+        "git commit -m initial; git checkout -b work; echo new > collision; "
+        "git add collision; git commit -m work; git checkout base",
+    )
+    assert status == 0, events
+    collision = tmp_path / "collision"
+    collision.write_text("untracked\n")
+    status, events = await run(session, f"git {operation} work")
+    assert status == 1, events
+    assert collision.read_text() == "untracked\n"
+    collision.unlink()
+    status, events = await run(session, f"git {operation} work")
+    assert status == 0, events
+    assert collision.read_text() == "new\n"
+
+
 async def test_git_uses_session_cwd_and_passes_paths_to_porcelain(tmp_path):
     repo = tmp_path / "repo"
     (repo / "subdir").mkdir(parents=True)

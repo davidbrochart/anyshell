@@ -2,6 +2,7 @@
 
 import os
 import sys
+import time
 from collections.abc import Callable
 from contextlib import aclosing, contextmanager
 from functools import partial
@@ -545,6 +546,155 @@ async def checkout(
     if target is None and new_branch is None and not detach:
         raise ShellError("specify a branch, tag, or commit")
     _run(ctx, _checkout, target, new_branch=new_branch, detach=detach)
+
+
+def _integration_state(repo, revision):
+    from dulwich import porcelain
+    from dulwich.graph import find_merge_base
+    from dulwich.objectspec import parse_commit, parse_object
+
+    control = Path(repo.controldir())
+    if any(
+        (control / name).exists()
+        for name in (
+            "MERGE_HEAD",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            "rebase-merge",
+            "rebase-apply",
+        )
+    ):
+        raise ShellError("finish the Git operation already in progress first")
+    head = parse_commit(repo, "HEAD")
+    try:
+        target = parse_commit(repo, revision)
+    except KeyError:
+        try:
+            target = parse_commit(repo, parse_object(repo, revision).id)
+        except KeyError:
+            raise ShellError(f"could not resolve {revision!r}") from None
+    bases = find_merge_base(repo, [head.id, target.id])
+    if not bases:
+        raise ShellError("no common ancestor found")
+    status = porcelain.status(repo, ignored=True, untracked_files="all")
+    if any(status.staged.values()) or status.unstaged:
+        raise ShellError("commit or restore tracked changes before proceeding")
+    return head, target, bases, status.untracked
+
+
+def _protect_untracked(repo, old_tree, new_tree, untracked):
+    from dulwich.diff_tree import tree_changes
+
+    files = {path.rstrip(b"/") for path in untracked}
+    directories = {
+        os.fsencode(parent.as_posix())
+        for path in files
+        for parent in Path(os.fsdecode(path)).parents
+    }
+    for change in tree_changes(repo.object_store, old_tree, new_tree):
+        if change.new is None:
+            continue
+        path = change.new.path
+        parents = Path(os.fsdecode(path)).parents
+        if (
+            path in directories
+            or path in files
+            or any(os.fsencode(parent.as_posix()) in files for parent in parents)
+        ):
+            raise ShellError(
+                f"untracked files would be overwritten at {os.fsdecode(path)!r}"
+            )
+
+
+def _merge(repo, revision, *, ff_only, message):
+    from dulwich import porcelain
+
+    head, target, bases, untracked = _integration_state(repo, revision)
+    if target.id in bases:
+        return "Already up to date."
+    if head.id in bases:
+        _protect_untracked(repo, head.tree, target.tree, untracked)
+        porcelain.reset(repo, "hard", target.id)
+        return f"Fast-forward to {target.id.decode('ascii')}"
+    if ff_only:
+        raise ShellError("cannot fast-forward")
+    for base in bases:
+        _protect_untracked(repo, repo[base].tree, target.tree, untracked)
+    oid, conflicts = porcelain.merge(
+        repo, target, message=message.encode() if message is not None else None
+    )
+    if conflicts:
+        paths = ", ".join(os.fsdecode(path) for path in conflicts)
+        raise ShellError(
+            f"merge conflicts in {paths}. Resolve them, then git add and git commit."
+        )
+    return f"Merged as {oid.decode('ascii')}"
+
+
+@_app.command(name="merge")
+async def merge(
+    revision: str,
+    *,
+    ff_only: bool = False,
+    message: Annotated[str | None, Parameter(name=["--message", "-m"])] = None,
+    ctx: GitContext,
+    stdout: GitOutput,
+):
+    """Merge a revision into the current branch."""
+    await stdout.send(_run(ctx, _merge, revision, ff_only=ff_only, message=message))
+
+
+def _rebase(repo, upstream):
+    from dulwich import porcelain
+    from dulwich.merge import three_way_merge
+    from dulwich.repo import get_user_identity
+
+    head, target, bases, untracked = _integration_state(repo, upstream)
+    if target.id in bases:
+        return "Already up to date."
+    store = repo.object_store
+    original = head
+    pending = []
+    while original.id not in bases:
+        if len(original.parents) != 1:
+            raise ShellError("rebase requires linear history since the merge base")
+        pending.append(original)
+        original = store[original.parents[0]]
+
+    config = repo.get_config_stack()
+    attributes = repo.get_gitattributes()
+    tip = target
+    for commit in reversed(pending):
+        tree, conflicts = three_way_merge(
+            store, store[commit.parents[0]], tip, commit, attributes, config
+        )
+        if conflicts:
+            paths = ", ".join(os.fsdecode(path) for path in conflicts)
+            raise ShellError(
+                f"rebase stopped before applying changes due to conflicts in {paths}"
+            )
+        if tree.id == tip.tree:
+            continue
+        rewritten = commit.copy()
+        rewritten.tree = tree.id
+        rewritten.parents = [tip.id]
+        rewritten.committer = get_user_identity(config, kind="COMMITTER")
+        rewritten.commit_time = int(time.time())
+        rewritten.commit_timezone = 0
+        rewritten.gpgsig = None
+        store.add_object(tree)
+        store.add_object(rewritten)
+        tip = rewritten
+
+    _protect_untracked(repo, head.tree, tip.tree, untracked)
+    porcelain.reset(repo, "hard", tip.id)
+    return f"Rebased onto {target.id.decode('ascii')}"
+
+
+@_app.command(name="rebase")
+async def rebase(upstream: str, *, ctx: GitContext, stdout: GitOutput):
+    """Replay the current branch's linear commits onto an upstream revision."""
+    await stdout.send(_run(ctx, _rebase, upstream))
 
 
 _remote_app = App(name="remote", help="Manage remote repositories.", version_flags=())
