@@ -691,13 +691,39 @@ async def test_git_diff_opens_anytext_view_and_switches_files(tmp_path, monkeypa
         await pilot.click(diff._original, offset=(5, 0))
         assert str(ask.label) == "Ask Tau"
         view.query_one("#git-diff-markers", widgets.Checkbox).value = True
-        await wait_for(lambda: "+" in diff._modified.render_line(0).text)
-        old_number = diff._original.render_line(0).text.index("1")
-        new_number = diff._modified.render_line(0).text.index("1")
+        await wait_for(
+            lambda: (
+                "-" in diff._original.render_line(0).text
+                and "+" in diff._modified.render_line(0).text
+            )
+        )
+
+        async def click_line_number(pane, row, number, *, shift=False):
+            def number_is_visible():
+                rendered = pane.render_line(row).text
+                if number not in rendered:
+                    return False
+                origin = pane.content_region.offset
+                widget, _ = app.screen.get_widget_at(
+                    origin.x + rendered.index(number), origin.y + row
+                )
+                return widget is pane
+
+            await wait_for(number_is_visible)
+            gutter = pane.content_region.offset - pane.region.offset
+            assert await pilot.click(
+                pane,
+                offset=(
+                    gutter.x + pane.render_line(row).text.index(number),
+                    gutter.y + row,
+                ),
+                shift=shift,
+            )
+
         body_column = diff._modified.render_line(0).text.index("after-a")
-        await pilot.click(diff._original, offset=(old_number, 0))
+        await click_line_number(diff._original, 0, "1")
         await wait_for(lambda: view._selection == (0, 1, 1))
-        await pilot.click(diff._modified, offset=(new_number, 0))
+        await click_line_number(diff._modified, 0, "1")
         await wait_for(lambda: view._selection == (1, 1, 1))
         assert str(ask.label) == "Ask Tau"
         selection_color = app.screen.get_component_rich_style(
@@ -713,10 +739,9 @@ async def test_git_diff_opens_anytext_view_and_switches_files(tmp_path, monkeypa
         await pilot.click(diff._modified, offset=(5, 0))
         await wait_for(lambda: view._selection is None)
         await wait_for(lambda: diff_background(body_column) != selection_color)
-        await pilot.click(diff._modified, offset=(new_number, 0))
+        await click_line_number(diff._modified, 0, "1")
         await wait_for(lambda: view._selection == (1, 1, 1))
-        next_number = diff._modified.render_line(1).text.index("2")
-        await pilot.click(diff._modified, offset=(next_number, 1), shift=True)
+        await click_line_number(diff._modified, 1, "2", shift=True)
         await wait_for(lambda: view._selection == (1, 1, 2))
         assert str(ask.label) == "Ask Tau"
         await pilot.click(ask)
