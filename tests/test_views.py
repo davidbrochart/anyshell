@@ -92,9 +92,13 @@ async def test_view_startup_failure_keeps_shell_available():
         assert lifecycle == ["start", "stop"]
 
 
-async def test_closing_view_restores_prompt_with_other_focusable_widgets(monkeypatch):
+async def test_closing_view_restores_prompt_with_other_focusable_widgets():
+    class FocusShiftingView(DemoView):
+        def on_unmount(self):
+            self.screen.set_focus(self.screen.query_one(Button))
+
     session = Session()
-    register(session, [])
+    register(session, [], view_type=FocusShiftingView)
 
     class Host(ShellApp):
         def compose(self):
@@ -108,15 +112,6 @@ async def test_closing_view_restores_prompt_with_other_focusable_widgets(monkeyp
         await pilot.press("enter")
         await wait_for(lambda: bool(app.query(DemoView)))
         await wait_for(lambda: app.query_one(DemoView).has_focus)
-        reset_focus = app.screen._reset_focus
-
-        def focus_host_on_removal(widget, avoiding=None):
-            if isinstance(widget, DemoView):
-                app.screen.set_focus(app.query_one(Button))
-            else:
-                reset_focus(widget, avoiding)
-
-        monkeypatch.setattr(app.screen, "_reset_focus", focus_host_on_removal)
         await pilot.press("q")
         await wait_for(lambda: not app.query_one(Shell)._busy)
         await wait_for(lambda: editor.has_focus)

@@ -686,9 +686,7 @@ class Shell(Vertical, can_focus=True):
             self.post_message(self.Exited(self, self.session.exit_status))
 
     def _restore_prompt(self) -> None:
-        restore_focus = self.has_focus_within or (
-            self._restore_prompt_focus and self.app.focused is None
-        )
+        restore_focus = self.has_focus_within or self._restore_prompt_focus
         self._restore_prompt_focus = False
         if self.session.exit_status is None and self.is_attached and not self._pruning:
             self._history_index = len(self.session.history)
