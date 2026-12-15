@@ -99,6 +99,11 @@ repositories on the virtual filesystem.
 Desktop pushes run in a worker thread so other panes stay responsive. The
 push command waits for Dulwich to finish updating the remote and local refs.
 
+Use `git pull` to fetch and integrate the configured upstream, or
+`git pull REMOTE BRANCH` to choose a remote branch explicitly. Pull defaults
+to fast-forward updates unless a rebase preference is configured.
+Use `--rebase` or `--no-rebase` to select how divergent branches are integrated.
+
 Use `git fetch` to update remote-tracking branches and `FETCH_HEAD` without
 changing your working tree. Specify a remote and branch with
 `git fetch origin main`. Desktop fetches use the same worker-thread path as

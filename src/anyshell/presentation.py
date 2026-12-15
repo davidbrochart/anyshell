@@ -39,7 +39,7 @@ def _highlight_shell(source, commands) -> Text:
             at_head = False
         elif token.startswith("-") and token != "-":
             text.stylize(
-                "magenta", match.start(), match.start() + len(token.split("=")[0])
+                "bright_blue", match.start(), match.start() + len(token.split("=")[0])
             )
         elif command is not None:
             words = shlex.split(token)

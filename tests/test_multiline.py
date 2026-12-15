@@ -32,7 +32,7 @@ def test_command_echo_highlights_mixed_python_and_shell():
     assert styles["if"] != styles["git"]
     assert styles["git"] == styles["head"] == "bold cyan"
     assert styles["log"] == "bold green"
-    assert styles["--oneline"] == styles["-n"] == "magenta"
+    assert styles["--oneline"] == styles["-n"] == "bright_blue"
     assert styles["|"] == "bold yellow"
 
 

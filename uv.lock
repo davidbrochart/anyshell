@@ -64,7 +64,7 @@ dev = [
 requires-dist = [
     { name = "anyio", specifier = ">=4.11,<5" },
     { name = "anytau", marker = "python_full_version >= '3.12' and extra == 'tau'", specifier = ">=0.5.0,<1" },
-    { name = "anytext", specifier = ">=9.6.0,<10" },
+    { name = "anytext", specifier = ">=9.6.1,<10" },
     { name = "cyclopts", specifier = ">=5.4,<6" },
     { name = "dulwich", extras = ["merge"], specifier = ">=1.2.21,<2" },
     { name = "libghostty-py", marker = "(sys_platform == 'darwin' or sys_platform == 'linux') and extra == 'terminal'", specifier = ">=0.1.0" },
@@ -102,7 +102,7 @@ wheels = [
 
 [[package]]
 name = "anytext"
-version = "9.6.0"
+version = "9.6.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -114,9 +114,9 @@ dependencies = [
     { name = "sniffio" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/eb/54/ca0c61b4bb867e54531d3e15700f7213cb456f9252d46077ae019debe6f2/anytext-9.6.0.tar.gz", hash = "sha256:5be11f8e03b0ccfbfded8115c3144de01c97947f3e130c2c67f30aa279bed9ff", size = 1065107, upload-time = "2026-12-10T09:42:52.688Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/2a/b6/5bbdc9d0843fb1c272695141c14c7477025ba4a4229443678d974083e744/anytext-9.6.1.tar.gz", hash = "sha256:7766a5d7208b9615a39e8fec0e588f2ce6b45167cca02f521150e5182ecc69ec", size = 1065913, upload-time = "2026-12-15T10:01:50.637Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/7c/c7/d0783d0795bb7f9b2ca0e84472649e89f870c84e573225b307bd993eec61/anytext-9.6.0-py3-none-any.whl", hash = "sha256:4a1e400449dfc3159990a0ee3a9e8a2c278d57febf166e399ec3c1013b5d5b0a", size = 768049, upload-time = "2026-12-10T09:42:50.923Z" },
+    { url = "https://files.pythonhosted.org/packages/f4/31/d924dec373b096e08386fe05bead2d708fe7f97bfe914b50b5de31b56363/anytext-9.6.1-py3-none-any.whl", hash = "sha256:ab785d4302688ff8658999cd65ba25d20d92e67aeb185a77126ccb43d7534dd8", size = 768350, upload-time = "2026-12-15T10:01:49.114Z" },
 ]
 
 [[package]]

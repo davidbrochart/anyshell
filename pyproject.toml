@@ -9,7 +9,7 @@ license-files = ["LICENSE"]
 authors = [{name = "David Brochart", email = "david.brochart@gmail.com"}]
 dependencies = [
     "anyio>=4.11,<5",
-    "anytext>=9.6.0,<10",
+    "anytext>=9.6.1,<10",
     "cyclopts>=5.4,<6",
     "dulwich[merge]>=1.2.21,<2",
 ]

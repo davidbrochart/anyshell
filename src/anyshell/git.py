@@ -548,10 +548,8 @@ async def checkout(
     _run(ctx, _checkout, target, new_branch=new_branch, detach=detach)
 
 
-def _integration_state(repo, revision):
+def _integration_untracked(repo):
     from dulwich import porcelain
-    from dulwich.graph import find_merge_base
-    from dulwich.objectspec import parse_commit, parse_object
 
     control = Path(repo.controldir())
     if any(
@@ -565,7 +563,17 @@ def _integration_state(repo, revision):
         )
     ):
         raise ShellError("finish the Git operation already in progress first")
-    head = parse_commit(repo, "HEAD")
+    status = porcelain.status(repo, ignored=True, untracked_files="all")
+    if any(status.staged.values()) or status.unstaged:
+        raise ShellError("commit or restore tracked changes before proceeding")
+    return status.untracked
+
+
+def _integration_state(repo, revision):
+    from dulwich.graph import find_merge_base
+    from dulwich.objectspec import parse_commit, parse_object
+
+    untracked = _integration_untracked(repo)
     try:
         target = parse_commit(repo, revision)
     except KeyError:
@@ -573,13 +581,14 @@ def _integration_state(repo, revision):
             target = parse_commit(repo, parse_object(repo, revision).id)
         except KeyError:
             raise ShellError(f"could not resolve {revision!r}") from None
+    try:
+        head = parse_commit(repo, "HEAD")
+    except KeyError:
+        return None, target, [], untracked
     bases = find_merge_base(repo, [head.id, target.id])
     if not bases:
         raise ShellError("no common ancestor found")
-    status = porcelain.status(repo, ignored=True, untracked_files="all")
-    if any(status.staged.values()) or status.unstaged:
-        raise ShellError("commit or restore tracked changes before proceeding")
-    return head, target, bases, status.untracked
+    return head, target, bases, untracked
 
 
 def _protect_untracked(repo, old_tree, new_tree, untracked):
@@ -612,8 +621,8 @@ def _merge(repo, revision, *, ff_only, message):
     head, target, bases, untracked = _integration_state(repo, revision)
     if target.id in bases:
         return "Already up to date."
-    if head.id in bases:
-        _protect_untracked(repo, head.tree, target.tree, untracked)
+    if head is None or head.id in bases:
+        _protect_untracked(repo, head.tree if head else None, target.tree, untracked)
         porcelain.reset(repo, "hard", target.id)
         return f"Fast-forward to {target.id.decode('ascii')}"
     if ff_only:
@@ -650,6 +659,10 @@ def _rebase(repo, upstream):
     from dulwich.repo import get_user_identity
 
     head, target, bases, untracked = _integration_state(repo, upstream)
+    if head is None:
+        _protect_untracked(repo, None, target.tree, untracked)
+        porcelain.reset(repo, "hard", target.id)
+        return f"Fast-forward to {target.id.decode('ascii')}"
     if target.id in bases:
         return "Already up to date."
     store = repo.object_store
@@ -895,7 +908,9 @@ def _remote_transport(repo, ctx, remote, *, operation):
     try:
         if isinstance(client, LocalGitClient):
             fs = _local(ctx)
-            if named_remote or parsed.scheme == "file":
+            if remote == "." and operation == "fetch":
+                target = Path(repo.path)
+            elif named_remote or parsed.scheme == "file":
                 target = (Path(repo.path) / path).resolve()
                 if not target.is_relative_to(fs.root):
                     raise ShellError("remote path leaves the workspace")
@@ -1035,7 +1050,7 @@ async def push(
     )
 
 
-def _fetch_branches(repo, ctx, remote, branch):
+def _fetch_branches(repo, ctx, remote, branch, *, for_pull=False):
     from dulwich.file import GitFile
     from dulwich.refs import HEADREF, LOCAL_BRANCH_PREFIX, Ref, check_ref_format
 
@@ -1112,6 +1127,12 @@ def _fetch_branches(repo, ctx, remote, branch):
         repo.refs.import_refs(Ref(b"refs/remotes/" + os.fsencode(remote)), heads)
     with GitFile(Path(repo.controldir()) / "FETCH_HEAD", "wb") as stream:
         stream.write(contents)
+    if for_pull:
+        if merge_name not in heads:
+            raise ShellError(
+                "could not identify a branch to pull; specify a remote and branch"
+            )
+        return heads[merge_name]
     count = len(heads)
     return f"Fetched {count} {'branch' if count == 1 else 'branches'}"
 
@@ -1126,6 +1147,53 @@ async def fetch(
 ):
     """Fetch remote branches without changing the working tree."""
     await stdout.send(await _run_remote(ctx, _fetch_branches, remote, branch))
+
+
+def _pull_branch(repo, ctx, remote, branch, *, rebase, ff_only):
+    config = repo.get_config_stack()
+    current = _current_branch(repo)
+    section = (b"branch", current) if current is not None else None
+    if (
+        remote is None
+        and branch is None
+        and (
+            section is None
+            or not _config_values(config, section, b"remote")
+            or not _config_values(config, section, b"merge")
+        )
+    ):
+        raise ShellError("no upstream is configured; specify a remote and branch")
+
+    if rebase is None:
+        if section is not None:
+            rebase = config.get_boolean(section, b"rebase", None)
+        if rebase is None:
+            rebase = config.get_boolean((b"pull",), b"rebase", None)
+
+    # Integrate the exact commit returned by this fetch, even if FETCH_HEAD
+    # or a remote-tracking ref is updated by another process.
+    target = _fetch_branches(repo, ctx, remote, branch, for_pull=True)
+    if rebase and not ff_only:
+        return _rebase(repo, target)
+    return _merge(repo, target, ff_only=ff_only or rebase is None, message=None)
+
+
+@_app.command(name="pull")
+async def pull(
+    remote: str | None = None,
+    branch: str | None = None,
+    *,
+    rebase: bool | None = None,
+    ff_only: bool = False,
+    ctx: GitContext,
+    stdout: GitOutput,
+):
+    """Fetch and integrate the configured upstream or a named remote branch."""
+    await stdout.send(
+        await _run_remote(
+            ctx, _pull_branch, remote, branch, rebase=rebase, ff_only=ff_only
+        )
+    )
 
 
 GIT_COMMAND = Command("git", _DESCRIPTION, _app)

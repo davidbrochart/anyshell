@@ -89,6 +89,24 @@ class PageRequest:
 Emitter = Callable[[Event], Awaitable[None]]
 
 
+class PaneHost(Protocol):
+    """Workspace actions available to an attached shell session."""
+
+    def list_panes(self) -> list[dict[str, int | str | bool]]: ...
+
+    def pane_session(self, pane_id: int) -> Session: ...
+
+    async def split_session(
+        self,
+        session: Session,
+        orientation: Literal["horizontal", "vertical"],
+        *,
+        before: bool = False,
+    ) -> int: ...
+
+    def focus_pane_id(self, pane_id: int) -> None: ...
+
+
 class InlineChat(Protocol):
     """Chat providers can emit text deltas before their final Markdown output."""
 
@@ -734,6 +752,7 @@ class Session:
         self._next_job_id = 1
         self._job_group = None
         self.chat_factory: Callable[[], InlineChat] | None = None
+        self.pane_host: PaneHost | None = None
         self._chat: InlineChat | None = None
         self._chat_scope: anyio.CancelScope | None = None
         self._owner = self
