@@ -147,6 +147,44 @@ async def test_chat_diff_widget_stays_between_transcript_segments(prompt_positio
         assert not pane.query_one(Transcript).lines
 
 
+async def test_chat_diff_adds_scrollbar_row_when_resized():
+    app = ShellApp()
+    async with app.run_test(size=(80, 24)) as pilot:
+        shell = app.query_one(Shell)
+        patch = DiffOutput(
+            "--- notes.txt\n+++ notes.txt\n@@ -1 +1 @@\n-old\n+"
+            + "new text " * 3
+            + "\n",
+            "/notes.txt",
+        )
+        await shell.receive(Event("output", patch))
+        diff = shell.query_one(DiffView)
+        split = diff.query_one(SplitPane)
+        right = split.second
+        await wait_until(lambda: "new text" in right.render_line(0).text)
+        assert diff.region.height == 3
+        assert not right.show_horizontal_scrollbar
+
+        divider = split.divider
+        initial_position = split.position
+        x, y = divider.region.offset
+        assert await pilot.mouse_down(divider)
+        await pilot.hover(offset=(x + 15, y))
+        await wait_until(
+            lambda: (
+                right.show_horizontal_scrollbar
+                and right.scrollable_content_region.height == 1
+                and diff.region.height == 4
+            )
+        )
+        assert "new text" in right.render_line(0).text
+        await pilot.mouse_up(offset=(x + 15, y))
+        split.position = initial_position
+        await wait_until(
+            lambda: not right.show_horizontal_scrollbar and diff.region.height == 3
+        )
+
+
 @pytest.mark.parametrize("prompt_position", ["inline", "bottom"])
 async def test_split_nested_layout_and_independent_sessions(prompt_position):
     session = Session(MemoryFileSystem({"docs/file": "data"}))

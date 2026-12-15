@@ -612,8 +612,59 @@ async def test_git_fetch_downloads_refs_without_touching_worktree(
     assert any("no remote branch" in event.value for event in events)
 
 
+@pytest.mark.parametrize("strategy", ["--rebase", "--no-rebase"])
+async def test_git_pull_integrates_remote_branch(tmp_path, monkeypatch, strategy):
+    from dulwich.repo import Repo
+
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    for variable in ("GIT_AUTHOR", "GIT_COMMITTER"):
+        monkeypatch.setenv(f"{variable}_NAME", "AnyShell Test")
+        monkeypatch.setenv(f"{variable}_EMAIL", "test@example.org")
+    (tmp_path / "source").mkdir()
+    (tmp_path / "work").mkdir()
+    session = Session(LocalFileSystem(tmp_path))
+    status, events = await run(
+        session,
+        "cd source; git init; git checkout -b main; echo initial > common; "
+        "git add common; git commit -m initial; "
+        "cd ../work; git init; git checkout -b local; git remote add origin ../source; "
+        "git pull origin main",
+    )
+    assert status == 0, events
+    assert (tmp_path / "work" / "common").read_text().strip() == "initial"
+    with Repo(tmp_path / "work") as local:
+        assert local.refs.read_ref(b"HEAD") == b"ref: refs/heads/local"
+        section = (b"branch", b"local")
+        config = local.get_config()
+        config.set(section, b"remote", b"origin")
+        config.set(section, b"merge", b"refs/heads/main")
+        config.write_to_path()
+
+    status, events = await run(
+        session,
+        "echo local > local.txt; git add local.txt; git commit -m local; "
+        "cd ../source; echo remote > remote.txt; git add remote.txt; git commit -m remote; "
+        "cd ../work",
+    )
+    assert status == 0, events
+    with Repo(tmp_path / "work") as local, Repo(tmp_path / "source") as remote:
+        original, upstream = local.head(), remote.head()
+        status, events = await run(session, "git pull")
+        assert status == 1, events
+        assert any("cannot fast-forward" in event.value for event in events)
+        assert local.head() == original
+        status, events = await run(session, f"git pull {strategy}")
+        assert status == 0, events
+        parents = [upstream] if strategy == "--rebase" else [original, upstream]
+        assert local[local.head()].parents == parents
+    assert (tmp_path / "work" / "remote.txt").read_text().strip() == "remote"
+    assert (tmp_path / "work" / "local.txt").read_text().strip() == "local"
+
+
 async def test_git_diff_opens_anytext_view_and_switches_files(tmp_path, monkeypatch):
     from anytext import widgets
+    from anytext.widgets import SplitPane
 
     from anyshell.diff_view import GitDiffView
     from anyshell.frontend import CommandInput, ShellApp
@@ -747,6 +798,14 @@ async def test_git_diff_opens_anytext_view_and_switches_files(tmp_path, monkeypa
         assert await pilot.click(toggle)
         await wait_for(lambda: view.terminal_visible and prompt.has_focus)
         assert prompt.value == "? in file `/.project/a.txt`: "
+        divider = view.query_one("#git-diff-columns", SplitPane).divider
+        x, y = divider.region.offset
+        assert await pilot.mouse_down(divider)
+        await pilot.mouse_up(offset=(x - 4, y))
+        await wait_for(lambda: divider.region.x == x - 4 and divider.has_focus)
+        scroll = terminal.query_one("#shell-scroll")
+        assert await pilot.click(scroll, offset=(2, scroll.size.height - 2))
+        await wait_for(lambda: prompt.has_focus)
         await pilot.press("q")
         assert prompt.value.endswith("q")
         prompt.value = "echo side panel"

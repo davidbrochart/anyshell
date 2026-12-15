@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import count
 from typing import Literal
 
+import anyio
 from anytext import events, on
 from anytext.containers import Vertical
 from anytext.widget import Widget
 from anytext.widgets import SplitPane
 
 from .editor import FileEditor
-from .engine import Session
+from .engine import Session, ShellError
 from .frontend import CommandInput, RunningCursor, Shell
 from .pager import Pager
 
@@ -54,9 +56,18 @@ class ShellWorkspace(Widget):
         self.active = Shell(session, prompt_position=prompt_position)
         self.panes = [self.active]
         self._tree: Shell | _Split = self.active
+        self._pane_ids = count(1)
+        self._panes_by_id = {next(self._pane_ids): self.active}
+        self._layout_lock = anyio.Lock()
+        session.pane_host = self
 
     def compose(self):
         yield self.active
+
+    def on_unmount(self) -> None:
+        for pane in self._panes_by_id.values():
+            if pane.session.pane_host is self:
+                pane.session.pane_host = None
 
     def _replace(self, original, replacement):
         def replace(node):
@@ -149,15 +160,54 @@ class ShellWorkspace(Widget):
         self.screen.set_focus(target, scroll_visible=False)
         self._mark_active()
 
+    def list_panes(self) -> list[dict[str, int | str | bool]]:
+        return [
+            {"id": pane_id, "cwd": pane.session.cwd, "focused": pane is self.active}
+            for pane_id, pane in self._panes_by_id.items()
+            if pane.is_attached
+        ]
+
+    def _pane_by_id(self, pane_id: int) -> Shell:
+        pane = self._panes_by_id.get(pane_id)
+        if pane is None or not pane.is_attached:
+            raise ShellError(f"no such pane: {pane_id}")
+        return pane
+
+    def pane_session(self, pane_id: int) -> Session:
+        return self._pane_by_id(pane_id).session
+
+    def focus_pane_id(self, pane_id: int) -> None:
+        self.active = self._pane_by_id(pane_id)
+        self._focus_active()
+
+    async def split_session(
+        self,
+        session: Session,
+        orientation: Literal["horizontal", "vertical"],
+        *,
+        before: bool = False,
+    ) -> int:
+        async with self._layout_lock:
+            original = next(
+                (pane for pane in self.panes if pane.session is session), None
+            )
+            if original is None or not original.is_attached:
+                raise ShellError("the source pane is closed")
+            with anyio.CancelScope(shield=True):
+                return await self._split_pane(original, orientation, before=before)
+
     async def split_active(self, orientation: Literal["horizontal", "vertical"]):
+        await self.split_session(self.active.session, orientation)
+
+    async def _split_pane(self, original, orientation, *, before) -> int:
         self._sync_tree()
-        original = self.active
         session = Session(
             original.session.filesystem, allow_external=original.session.allow_external
         )
         session.cwd = original.session.cwd
         session.commands = original.session.commands.copy()
         session.chat_factory = original.session.chat_factory
+        session.pane_host = self
         new = Shell(session, prompt_position=self.prompt_position, focus_on_mount=False)
         first, second = Vertical(), Vertical()
         split = SplitPane(
@@ -176,13 +226,17 @@ class ShellWorkspace(Widget):
         # Paint only once both live panes are inside the completed split.
         with self.app.batch_update():
             await original.parent.mount(split, before=original)
-            original.reparent(first)
-            self._replace(original, _Split(original, new, split))
-            self.panes.insert(self.panes.index(original) + 1, new)
-            await second.mount(new)
+            original.reparent(second if before else first)
+            first_shell, second_shell = (new, original) if before else (original, new)
+            self._replace(original, _Split(first_shell, second_shell, split))
+            self.panes.insert(self.panes.index(original) + (0 if before else 1), new)
+            await (first if before else second).mount(new)
+        pane_id = next(self._pane_ids)
+        self._panes_by_id[pane_id] = new
         await self._settle_layout()
         self.active = new
         self._focus_active()
+        return pane_id
 
     def focus_pane(self, direction: Literal["up", "down", "left", "right"]):
         source = self.active.region
@@ -227,6 +281,12 @@ class ShellWorkspace(Widget):
         await self.close_pane(self.active)
 
     async def close_pane(self, closing: Shell):
+        async with self._layout_lock:
+            if closing in self.panes:
+                with anyio.CancelScope(shield=True):
+                    await self._close_pane(closing)
+
+    async def _close_pane(self, closing: Shell):
         self._sync_tree()
         if len(self.panes) == 1:
             return
@@ -248,6 +308,11 @@ class ShellWorkspace(Widget):
             survivor.reparent(parent.widget.parent, before=parent.widget)
             self._replace(parent, sibling)
             self.panes.remove(closing)
+            pane_id = next(
+                key for key, pane in self._panes_by_id.items() if pane is closing
+            )
+            del self._panes_by_id[pane_id]
+            closing.session.pane_host = None
             remaining = (
                 self.panes[min(index, len(self.panes) - 1)]
                 if previous_active is closing

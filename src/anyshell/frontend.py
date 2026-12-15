@@ -336,6 +336,21 @@ class ShellScroll(VerticalScroll, can_focus=False):
             shell._request_prompt_scroll()
 
 
+class ShellTerminal(Vertical):
+    def on_mouse_up(self, event: events.MouseUp) -> None:
+        if event.button != 1:
+            return
+        shell = self.query_ancestor(Shell)
+        if shell._active_view is not None:
+            return
+        target = shell.query_one(
+            RunningCursor
+            if shell._busy and shell.prompt_position == "inline"
+            else CommandInput
+        )
+        target.focus(scroll_visible=False)
+
+
 class Transcript(SelectableLog, can_focus=False):
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
@@ -370,17 +385,6 @@ class Transcript(SelectableLog, can_focus=False):
             self.query_ancestor(Shell)._request_prompt_scroll()
         return result
 
-    def on_mouse_up(self) -> None:
-        shell = self.query_ancestor(Shell)
-        if shell._active_view is not None:
-            return
-        target = shell.query_one(
-            RunningCursor
-            if shell._busy and shell.prompt_position == "inline"
-            else CommandInput
-        )
-        target.focus(scroll_visible=False)
-
     def clear(self):
         result = super().clear()
         self.styles.height = 0
@@ -390,8 +394,15 @@ class Transcript(SelectableLog, can_focus=False):
 class TranscriptDiff(DiffView):
     """Fit the frame to the rendered diff, with scrolling for longer patches."""
 
+    def on_mount(self) -> None:
+        for pane in (self._original, self._modified, self._unified):
+            self.watch(pane, "show_horizontal_scrollbar", self._fit_height, init=False)
+
     def _rebuild(self) -> None:
         super()._rebuild()
+        self._fit_height()
+
+    def _fit_height(self) -> None:
         panes = (
             (self._original, self._modified)
             if self._panes.display
@@ -533,7 +544,7 @@ class Shell(Vertical, can_focus=True):
         )
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="shell-terminal"):
+        with ShellTerminal(id="shell-terminal"):
             with ShellScroll(id="shell-scroll"):
                 yield Transcript(
                     id="transcript",
