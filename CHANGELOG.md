@@ -2,8 +2,18 @@
 
 ## Unreleased
 
-- Require Anytext 9.6.0 for text selection in Git diffs. The optional `tau`
-  extra installs AnyTau 0.5.0 or newer for inline chat on Python 3.12 and later.
+## 0.9.0 — 2026-12-15
+
+- Chat with Tau using `?`, choose a provider with `tau --provider`, and ask
+  Tau to list, split, or focus shell panes and run commands in them.
+- Ask Tau about selected lines in interactive Git diffs and toggle a terminal
+  alongside the diff. Inline edit diffs keep their text visible during resizing.
+- Render submitted Tau prompts as Markdown and highlight shell and Python
+  commands. Expand multiline inline drafts into the shell scrollback.
+- Add `git checkout`, `git merge`, `git rebase` for linear history, and
+  `git pull`. Add `rg` for file searches and `history` for command history.
+- Require AnyText 9.6.1 for the diff resizing fixes and AnyTau 0.6.0 for
+  the optional `tau` extra on Python 3.12 and later.
 
 ## 0.8.0 — 2026-12-04
 

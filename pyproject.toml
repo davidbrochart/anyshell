@@ -1,6 +1,6 @@
 [project]
 name = "anyshell"
-version = "0.8.0"
+version = "0.9.0"
 description = "An async Python command shell with an Anytext frontend"
 requires-python = ">=3.11"
 readme = "README.md"
@@ -15,7 +15,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-tau = ["anytau>=0.5.0,<1; python_version >= '3.12'"]
+tau = ["anytau>=0.6.0,<1; python_version >= '3.12'"]
 trio = ["trio>=0.31"]
 terminal = ["libghostty-py>=0.1.0; sys_platform == 'linux' or sys_platform == 'darwin'"]
 

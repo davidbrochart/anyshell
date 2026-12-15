@@ -31,7 +31,7 @@ wheels = [
 
 [[package]]
 name = "anyshell"
-version = "0.8.0"
+version = "0.9.0"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },
@@ -63,7 +63,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "anyio", specifier = ">=4.11,<5" },
-    { name = "anytau", marker = "python_full_version >= '3.12' and extra == 'tau'", specifier = ">=0.5.0,<1" },
+    { name = "anytau", marker = "python_full_version >= '3.12' and extra == 'tau'", specifier = ">=0.6.0,<1" },
     { name = "anytext", specifier = ">=9.6.1,<10" },
     { name = "cyclopts", specifier = ">=5.4,<6" },
     { name = "dulwich", extras = ["merge"], specifier = ">=1.2.21,<2" },
@@ -82,7 +82,7 @@ dev = [
 
 [[package]]
 name = "anytau"
-version = "0.5.0"
+version = "0.6.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -95,9 +95,9 @@ dependencies = [
     { name = "pygments" },
     { name = "rich" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/eb/5f/1c9fc283720fc04da43507b9a6d0d2c80609a4ea7fe2aeb27b9136985998/anytau-0.5.0.tar.gz", hash = "sha256:61731cf57d257e4cd83df877bcbaa3054ec7c62138fc68a0d02ccd5bc6841e74", size = 1502705, upload-time = "2026-12-10T11:20:48.118Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/61/77/a457c2c2e32eab67ba56d3c00a7f7349576ec21f61102bc3e53c37f703ec/anytau-0.6.0.tar.gz", hash = "sha256:a11874d431c5dddfa667800d82dff60639da1b37526ddf8b3e54171328c5e047", size = 1505538, upload-time = "2026-12-11T15:45:06.521Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/91/ac/265a0a648a431fb3c26c21db902650d17cca24cb48b2246972ecc7348a18/anytau-0.5.0-py3-none-any.whl", hash = "sha256:59549ffbe221004b6cc3c3f3adf16a41914aeb4a10fdb11aee8cde65392b538a", size = 630424, upload-time = "2026-12-10T11:20:46.738Z" },
+    { url = "https://files.pythonhosted.org/packages/97/c2/4d048f7b317d9f95ab077465ea40fca635a93ccf39e1071974a64409272c/anytau-0.6.0-py3-none-any.whl", hash = "sha256:3dee26a4cecb4f33cbed2be0b2f39c54a1a663fa99239d13e40bcfeb8bcd2509", size = 632212, upload-time = "2026-12-11T15:45:04.72Z" },
 ]
 
 [[package]]
